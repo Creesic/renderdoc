@@ -1,12 +1,10 @@
 """Pixel/vertex shader debug tracing: summarizes ReplayController.DebugPixel/DebugVertex traces.
 
-Resource-access identification (which descriptor a sample/load instruction touched) is done by a
-best-effort regex match against the disassembly line for that instruction, using DXBC-style
-register tokens (``t#``/``s#``/``u#``/``cb#[#]``). This resolves cleanly for DXBC (and
-similarly-styled DXIL) disassembly; other shader representations (SPIR-V, GLSL) still get the raw
-instruction text and register value changes, just without resolved resource identity — callers
-should treat ``resolved`` as best-effort and fall back to ``disassembly`` when it's empty. See
-renderdoc-mcp/TODO.md #1.
+Resource-access identification combines RenderDoc's shader-event flag with sample/load operations
+found in the disassembly. DXBC-style register tokens (``t#``/``s#``/``u#``/``cb#[#]``) resolve by
+bind number; SPIR-V-style ``ImageSample*`` operations resolve their image/sampler handle from the
+debug register state. Callers should still treat ``resolved`` as best-effort and fall back to
+``disassembly`` when it is empty.
 """
 
 from __future__ import annotations
@@ -113,6 +111,21 @@ def best_disassembly(controller: Any, pipe_obj: Any, refl: Any) -> str:
 _RES_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])([tsu])(\d+)(?![A-Za-z0-9_])")
 _CB_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])cb(\d+)\[(\d+)\]")
 _OUTPUT_REG_RE = re.compile(r"^o(\d+)$", re.IGNORECASE)
+_SAMPLE_OPCODE_RE = re.compile(
+    r"(?<![A-Za-z0-9_])((?:image(?:sample|gather|fetch)|sample(?!dimage)|gather|fetch)"
+    r"[A-Za-z0-9_]*|ld(?:_[A-Za-z0-9_]+)*)",
+    re.IGNORECASE,
+)
+_SPIRV_RESOURCE_HANDLE_RE = re.compile(
+    r"\b(?:SampledImage|Image)(?:<[^>]*>)?\s+([%_A-Za-z][A-Za-z0-9_.$%-]*)"
+    r"\s*=\s*\*([A-Za-z_][A-Za-z0-9_]*)",
+    re.IGNORECASE,
+)
+_VALUE_REF_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(%[A-Za-z0-9_.$-]+|_[A-Za-z0-9_.$-]+|[rv]\d+)(?:\.([xyzwrgba]{1,4}))?",
+    re.IGNORECASE,
+)
+_NUMBER_RE = re.compile(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?")
 
 _TYPE_ARRAY_ATTR = {
     "Float": "f32v",
@@ -241,6 +254,165 @@ def _heuristic_resource_refs(line_text: str) -> dict[str, list[Any]]:
     return refs
 
 
+def _split_operands(text: str) -> list[str]:
+    """Split disassembly operands without breaking constructor/function arguments."""
+    out: list[str] = []
+    start = 0
+    depth = 0
+    for i, ch in enumerate(text):
+        if ch in "([<":
+            depth += 1
+        elif ch in ")]>":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            out.append(text[start:i].strip())
+            start = i + 1
+    tail = text[start:].strip()
+    if tail:
+        out.append(tail)
+    return out
+
+
+def _apply_swizzle(value: Any, swizzle: str) -> Any:
+    if not swizzle or not isinstance(value, (list, tuple)):
+        return value
+    indices = {"x": 0, "r": 0, "y": 1, "g": 1, "z": 2, "b": 2, "w": 3, "a": 3}
+    selected = [value[indices[c]] for c in swizzle.lower() if indices[c] < len(value)]
+    return selected[0] if len(selected) == 1 else selected
+
+
+def _operand_value(operand: str, registers: dict[str, Any]) -> Any:
+    """Resolve a DXBC register/SSA or literal operand from the reconstructed debug state."""
+    match = _VALUE_REF_RE.search(operand)
+    if match:
+        value = registers.get(match.group(1), registers.get(match.group(1).lower()))
+        value = _apply_swizzle(value, match.group(2) or "")
+        if operand.lstrip().startswith("-"):
+            if isinstance(value, list):
+                return [-v if isinstance(v, (int, float)) else v for v in value]
+            if isinstance(value, (int, float)):
+                return -value
+        return value
+    literal = operand.strip()
+    if literal.startswith("l(") and literal.endswith(")"):
+        values = [float(v) for v in _NUMBER_RE.findall(literal[2:-1])]
+        return values[0] if len(values) == 1 else values
+    if _NUMBER_RE.fullmatch(literal):
+        return float(literal)
+    return None
+
+
+def _sample_detail(
+    line_text: str,
+    registers: dict[str, Any],
+    change_rows: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Best available texture lookup inputs/results from a shader-debug step.
+
+    RenderDoc's public ShaderDebugState marks sample/load/gather instructions but does not carry a
+    backend-neutral sample record. DXBC-style disassembly names the operands, so combine it with
+    the register state reconstructed from prior steps. Unknown representations stay explicit
+    instead of fabricating coordinates or a mip.
+    """
+    match = _SAMPLE_OPCODE_RE.search(line_text)
+    operation = match.group(1).lower() if match else "unknown"
+    operand_text = line_text[match.end():].strip() if match else ""
+    assignment_syntax = bool(match and "=" in line_text[:match.start()])
+    destination = ""
+    if assignment_syntax:
+        destination_match = _VALUE_REF_RE.search(line_text[:line_text.index("=")])
+        destination = destination_match.group(1) if destination_match else ""
+        end = operand_text.rfind(")")
+        operands = [destination] + _split_operands(operand_text[1:end]) if operand_text.startswith("(") and end > 0 else []
+    # DXBC prints return/resource type annotations between the opcode and destination, e.g.
+    # ``sample_indexable(texture2d)(float,float,float,float) r0, r1, t0, s0``.
+    while not assignment_syntax and operand_text.startswith("("):
+        depth = 0
+        end = -1
+        for i, ch in enumerate(operand_text):
+            depth += ch == "("
+            depth -= ch == ")"
+            if depth == 0:
+                end = i
+                break
+        if end < 0:
+            break
+        operand_text = operand_text[end + 1:].strip()
+    if not assignment_syntax:
+        operands = _split_operands(operand_text)
+        destination = operands[0] if operands else ""
+    image_syntax = operation.startswith("image")
+    coordinate_index = 2 if image_syntax else 1
+    resource_index = 1 if image_syntax else 2
+    coordinate_operand = operands[coordinate_index] if len(operands) > coordinate_index else ""
+    coordinate_value = _operand_value(coordinate_operand, registers) if coordinate_operand else None
+    raw_coordinate_value = coordinate_value
+    if "proj" in operation and isinstance(coordinate_value, list) and len(coordinate_value) >= 3:
+        divisor = coordinate_value[-1]
+        if isinstance(divisor, (int, float)) and divisor != 0:
+            coordinate_value = [value / divisor for value in coordinate_value[:-1]]
+    resource_operand = operands[resource_index] if len(operands) > resource_index else ""
+    resource_handle_value = _operand_value(resource_operand, registers) if resource_operand else None
+
+    destination_match = _VALUE_REF_RE.search(destination)
+    destination_name = destination_match.group(1) if destination_match else ""
+    returned_value = None
+    for change in change_rows:
+        if destination_name and change.get("name") == destination_name:
+            returned_value = change.get("after")
+            break
+    if returned_value is None and len(change_rows) == 1:
+        returned_value = change_rows[0].get("after")
+
+    lod: dict[str, Any] = {"mode": "unavailable", "value": None}
+    if operation.startswith("sample_l") or "explicitlod" in operation:
+        operand = operands[-1] if len(operands) >= 5 else ""
+        lod = {"mode": "explicit", "operand": operand, "value": _operand_value(operand, registers)}
+    elif operation.startswith("sample_b"):
+        operand = operands[-1] if len(operands) >= 5 else ""
+        lod = {
+            "mode": "implicit_with_bias",
+            "bias_operand": operand,
+            "bias": _operand_value(operand, registers),
+            "value": None,
+        }
+    elif operation.startswith("sample_d"):
+        ddx = operands[-2] if len(operands) >= 6 else ""
+        ddy = operands[-1] if len(operands) >= 6 else ""
+        lod = {
+            "mode": "explicit_gradients",
+            "ddx_operand": ddx,
+            "ddx": _operand_value(ddx, registers),
+            "ddy_operand": ddy,
+            "ddy": _operand_value(ddy, registers),
+            "value": None,
+        }
+    elif operation.startswith("sample_c_lz"):
+        lod = {"mode": "explicit", "value": 0.0}
+    elif operation.startswith(("sample", "gather", "imagesample", "imagegather")):
+        lod = {"mode": "implicit", "value": None}
+    elif operation.startswith(("ld", "imagefetch")):
+        mip = coordinate_value[-1] if isinstance(coordinate_value, list) and len(coordinate_value) >= 3 else None
+        lod = {"mode": "integer_coordinate_mip", "value": mip}
+
+    return {
+        "operation": operation,
+        "coordinates": {
+            "operand": coordinate_operand,
+            "value": coordinate_value,
+            **({"homogeneous_value": raw_coordinate_value} if raw_coordinate_value is not coordinate_value else {}),
+            "space": "integer_texel" if operation.startswith(("ld", "imagefetch")) else "normalized",
+        },
+        "resource_operand": resource_operand,
+        "resource_handle_value": resource_handle_value,
+        "lod_or_mip": lod,
+        "destination": destination,
+        "returned_value": returned_value,
+        "detail_source": "disassembly_and_debug_registers",
+        "detail_complete": coordinate_value is not None and returned_value is not None,
+    }
+
+
 _REFL_LIST_FOR_KIND = {
     "srv": "readOnlyResources",
     "uav": "readWriteResources",
@@ -269,6 +441,15 @@ def _resolve_binding(pipe: Any, stage: Any, kind: str, register: int, controller
         refl_index = _reflection_index_for_register(refl, list_attr, register)
         if refl_index is None:
             return None
+        return _resolve_binding_index(pipe, stage, kind, refl_index, controller)
+    except Exception:
+        return None
+
+
+def _resolve_binding_index(
+    pipe: Any, stage: Any, kind: str, reflection_index: int, controller: Any
+) -> dict[str, Any] | None:
+    try:
         if kind == "srv":
             lst = pipe.GetReadOnlyResources(stage)
         elif kind == "uav":
@@ -277,7 +458,7 @@ def _resolve_binding(pipe: Any, stage: Any, kind: str, register: int, controller
             lst = pipe.GetSamplers(stage)
         for used in lst:
             access = getattr(used, "access", None)
-            if access is not None and int(getattr(access, "index", -1)) == refl_index:
+            if access is not None and int(getattr(access, "index", -1)) == int(reflection_index):
                 return serialize_used_descriptor(used, controller)
         return None
     except Exception:
@@ -351,8 +532,16 @@ def summarize_debug_trace(
     constant_blocks = [shader_variable_to_value(v) for v in getattr(trace, "constantBlocks", []) or []]
 
     final_registers: dict[str, Any] = {}
+    register_values: dict[str, Any] = {}
+    for row in inputs:
+        name = str(row.get("name") or "")
+        if name:
+            value = row if row.get("members") else row.get("value")
+            register_values[name] = value
+            register_values[name.lower()] = value
     resource_accesses: list[dict[str, Any]] = []
     nan_or_inf_steps: list[dict[str, Any]] = []
+    spirv_resource_handles: dict[str, int] = {}
 
     prev_instruction = 0
     for step_index, state in enumerate(states):
@@ -380,12 +569,38 @@ def summarize_debug_trace(
                 final_registers[reg_name] = stored
             change_rows.append(row)
 
-        if flags & sample_flag:
-            info = _instruction_line_info(inst_info, inst_numbers, prev_instruction)
-            line_text = _disasm_line_text(disasm_lines, info)
+        info = _instruction_line_info(inst_info, inst_numbers, prev_instruction)
+        line_text = _disasm_line_text(disasm_lines, info)
+        handle = _SPIRV_RESOURCE_HANDLE_RE.search(line_text)
+        if handle:
+            for reflection_index, resource in enumerate(
+                list(getattr(refl, "readOnlyResources", []) or [])
+            ):
+                if str(getattr(resource, "name", "") or "") == handle.group(2):
+                    spirv_resource_handles[handle.group(1).lower()] = reflection_index
+                    break
+        if flags & sample_flag or _SAMPLE_OPCODE_RE.search(line_text):
+            detail = _sample_detail(line_text, register_values, change_rows)
             refs = _heuristic_resource_refs(line_text)
             resolved: dict[str, Any] = {}
             srv = [r for i in refs["srv"] if (r := _resolve_binding(pipe, stage, "srv", i, controller, refl))]
+            resource_ref = _VALUE_REF_RE.search(str(detail.get("resource_operand", "")))
+            reflection_index = (
+                spirv_resource_handles.get(resource_ref.group(1).lower())
+                if resource_ref
+                else None
+            )
+            if not srv and reflection_index is not None:
+                binding = _resolve_binding_index(pipe, stage, "srv", reflection_index, controller)
+                if binding:
+                    srv = [binding]
+                    detail["resource_binding_index"] = reflection_index
+            if not srv and isinstance(detail.get("resource_handle_value"), (int, float)):
+                reflection_index = int(detail["resource_handle_value"])
+                binding = _resolve_binding_index(pipe, stage, "srv", reflection_index, controller)
+                if binding:
+                    srv = [binding]
+                    detail["resource_binding_index"] = reflection_index
             if srv:
                 resolved["srv"] = srv
             sampler = [r for i in refs["sampler"] if (r := _resolve_binding(pipe, stage, "sampler", i, controller, refl))]
@@ -397,6 +612,12 @@ def summarize_debug_trace(
             cb = [r for c in refs["cb"] if (r := _resolve_cb(pipe, stage, c["slot"], controller, refl))]
             if cb:
                 resolved["cb"] = cb
+            if srv:
+                detail["resolved_resource"] = srv[0]
+            if sampler:
+                detail["sampler_mode"] = sampler[0].get("sampler", sampler[0])
+            elif srv and srv[0].get("sampler"):
+                detail["sampler_mode"] = srv[0]["sampler"]
             resource_accesses.append(
                 {
                     "step_index": step_index,
@@ -404,11 +625,17 @@ def summarize_debug_trace(
                     "disassembly": line_text,
                     "registers_changed": change_rows,
                     "resolved": resolved,
+                    **detail,
                 }
             )
 
         if flags & nan_flag:
             nan_or_inf_steps.append({"step_index": step_index, "instruction": prev_instruction})
+
+        for change in change_rows:
+            name = str(change["name"])
+            register_values[name] = change.get("after")
+            register_values[name.lower()] = change.get("after")
 
         prev_instruction = int(getattr(state, "nextInstruction", prev_instruction) or prev_instruction)
 

@@ -80,6 +80,9 @@ void ReplayController::SetFrameEvent(uint32_t eventId, bool force)
     m_pDevice->ReplayLog(eventId, eReplay_WithoutDraw);
     FatalErrorCheck();
 
+    m_pDevice->ApplyDataOverridesAtEvent(eventId);
+    FatalErrorCheck();
+
     for(size_t i = 0; i < m_Outputs.size(); i++)
       m_Outputs[i]->SetFrameEvent(eventId);
 
@@ -2164,6 +2167,43 @@ void ReplayController::RemoveReplacement(ResourceId id)
   for(size_t i = 0; i < m_Outputs.size(); i++)
     if(m_Outputs[i]->GetType() != ReplayOutputType::Headless)
       m_Outputs[i]->Display();
+}
+
+ResultDetails ReplayController::InjectBufferData(ResourceId resourceId, uint64_t byteOffset,
+                                                 const bytebuf &data, uint32_t eventId)
+{
+  CHECK_REPLAY_THREAD();
+
+  ResultDetails ret = m_pDevice->InjectBufferData(resourceId, byteOffset, data, eventId);
+  if(ret.OK())
+  {
+    m_pDevice->ClearReplayCache();
+    m_EventID = ~0U;
+  }
+  return ret;
+}
+
+ResultDetails ReplayController::InjectTextureData(ResourceId resourceId, const Subresource &sub,
+                                                  const bytebuf &data, uint32_t eventId)
+{
+  CHECK_REPLAY_THREAD();
+
+  ResultDetails ret = m_pDevice->InjectTextureData(resourceId, sub, data, eventId);
+  if(ret.OK())
+  {
+    m_pDevice->ClearReplayCache();
+    m_EventID = ~0U;
+  }
+  return ret;
+}
+
+void ReplayController::ClearDataInjections()
+{
+  CHECK_REPLAY_THREAD();
+
+  m_pDevice->ClearDataInjections();
+  m_pDevice->ClearReplayCache();
+  m_EventID = ~0U;
 }
 
 void ReplayController::ClearReplayCache()

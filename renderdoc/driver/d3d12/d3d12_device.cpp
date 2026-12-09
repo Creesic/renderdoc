@@ -5709,6 +5709,9 @@ void WrappedID3D12Device::ReplayLog(uint32_t startEventID, uint32_t endEventID,
 
     DeviceWaitForIdle();
 
+    if(m_Replay)
+      m_Replay->ApplyDataOverridesAtEvent(0);
+
     // clear any previous ray dispatch references
     D3D12CommandData &cmd = *m_Queue->GetCommandData();
 

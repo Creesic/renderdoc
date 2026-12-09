@@ -5118,6 +5118,9 @@ void WrappedVulkan::ReplayLog(uint32_t startEventID, uint32_t endEventID, Replay
     VkMarkerRegion::Begin("!!!!RenderDoc Internal: ApplyInitialContents");
     ApplyInitialContents();
     VkMarkerRegion::End();
+
+    if(m_Replay)
+      m_Replay->ApplyDataOverridesAtEvent(0);
   }
 
   m_State = CaptureState::ActiveReplaying;

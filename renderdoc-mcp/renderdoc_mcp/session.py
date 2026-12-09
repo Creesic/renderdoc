@@ -102,6 +102,8 @@ class CaptureSession:
     events_by_id: dict[int, IndexedEvent] = field(default_factory=dict)
     events_ordered: list[int] = field(default_factory=list)
     chunk_index_by_event: dict[int, int] = field(default_factory=dict)
+    replay_overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
+    current_event_id: int = 0
 
     def shutdown(self, rd: Any) -> bool:
         shutdown_ok = False
@@ -304,6 +306,7 @@ class CaptureSessionManager:
         # and this process owns the controller exclusively, so forcing a full frame re-replay
         # on every tool call is pure waste.
         sess.controller.SetFrameEvent(event_id, force_complete_replay)
+        sess.current_event_id = int(event_id)
 
 
 def decode_cursor(cursor: str | None) -> int:

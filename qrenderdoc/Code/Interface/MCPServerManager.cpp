@@ -625,3 +625,120 @@ void MCPServerManager::scheduleListenProbe(int attempt)
 
   QTimer::singleShot(kIntervalMs, this, [this, attempt]() { scheduleListenProbe(attempt + 1); });
 }
+
+QProcess *MCPServerManager::startF2Export(ICaptureContext &ctx, const QString &capturePath,
+                                          const QString &outDir, bool includeLayers,
+                                          QString *errorDetail, QObject *parent)
+{
+  if(errorDetail)
+    errorDetail->clear();
+
+  QString exe;
+  QStringList prefixArgs;
+  const QString custom = ctx.Config().AI_MCP_PythonPath;
+  if(!custom.isEmpty())
+  {
+    if(!QFileInfo::exists(custom))
+    {
+      if(errorDetail)
+        *errorDetail = tr("Configured Python path does not exist: %1").arg(custom);
+      return NULL;
+    }
+#if defined(Q_OS_WIN32)
+    if(!interpreterMatchesRenderDocBuild(custom))
+    {
+      if(errorDetail)
+        *errorDetail = tr("Configured Python interpreter architecture does not match RenderDoc.");
+      return NULL;
+    }
+#endif
+    exe = custom;
+  }
+  else
+  {
+    const QString bundled = bundledPythonExecutablePath();
+    if(!bundled.isEmpty())
+    {
+      exe = bundled;
+    }
+    else
+    {
+      QString candidate = QStandardPaths::findExecutable(lit("python3"));
+      if(candidate.isEmpty())
+        candidate = QStandardPaths::findExecutable(lit("python"));
+#if defined(Q_OS_WIN32)
+      if(!candidate.isEmpty() && !interpreterMatchesRenderDocBuild(candidate))
+        candidate.clear();
+      if(candidate.isEmpty())
+      {
+        QString pylaunch = QStandardPaths::findExecutable(lit("py"));
+        if(!pylaunch.isEmpty())
+        {
+          candidate = pylaunch;
+#if defined(Q_OS_WIN64)
+          prefixArgs << lit("-3-64");
+#else
+          prefixArgs << lit("-3-32");
+#endif
+        }
+      }
+#endif
+      exe = candidate;
+    }
+  }
+
+  if(exe.isEmpty())
+  {
+    if(errorDetail)
+      *errorDetail =
+          tr("No compatible Python 3 interpreter found. Configure one in Settings -> MCP.");
+    return NULL;
+  }
+
+  const QString bundleDir = QApplication::applicationDirPath();
+  QStringList pyParts;
+#if defined(Q_OS_WIN32)
+  pyParts += windowsOrderedPymoduleDirs(bundleDir);
+  const QLatin1Char sep(';');
+#else
+  pyParts << QDir(bundleDir).absoluteFilePath(lit("pymodules"));
+  const QLatin1Char sep(':');
+#endif
+  pyParts << QDir(bundleDir).absoluteFilePath(lit("mcp"));
+  pyParts << QDir(bundleDir).absoluteFilePath(lit("mcp_site"));
+
+  QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+#if defined(Q_OS_WIN32)
+  prependWindowsRenderDocDllSearch(env, bundleDir, windowsOrderedPymoduleDirs(bundleDir));
+#endif
+  env.insert(lit("PYTHONPATH"), pyParts.join(sep));
+  env.insert(lit("PYTHONUTF8"), lit("1"));
+  env.insert(lit("RENDERDOC_MCP_APPDIR"), bundleDir);
+
+  QString workDir = bundleDir;
+#if defined(Q_OS_WIN32)
+  const QString bun = bundledPythonExecutablePath();
+  const QString exeCanon = QFileInfo(exe).canonicalFilePath();
+  const QString bunCanon = QFileInfo(bun).canonicalFilePath();
+  if(!bun.isEmpty() && !exeCanon.isEmpty() && !bunCanon.isEmpty() &&
+     exeCanon.compare(bunCanon, Qt::CaseInsensitive) == 0)
+    workDir = QFileInfo(bun).absolutePath();
+#endif
+
+  QStringList args = prefixArgs;
+  args << lit("-m") << lit("renderdoc_mcp.f2_export") << capturePath << lit("--out-dir") << outDir;
+  if(includeLayers)
+    args << lit("--layers");
+
+  QProcess *proc = new QProcess(parent);
+  proc->setProcessChannelMode(QProcess::MergedChannels);
+  proc->setProcessEnvironment(env);
+  proc->setWorkingDirectory(workDir);
+  if(!parent)
+  {
+    QObject::connect(proc, OverloadedSlot<int, QProcess::ExitStatus>::of(&QProcess::finished), proc,
+                     &QObject::deleteLater);
+  }
+  proc->start(exe, args);
+  return proc;
+}

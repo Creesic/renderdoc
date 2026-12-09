@@ -131,6 +131,22 @@ struct RenderOutputSubresource
 // Wherever at all possible functionality should be added as part of IReplayDriver,
 // *not* as part of IRemoteDriver, to keep the burden on remote drivers to a minimum.
 
+struct BufferDataOverride
+{
+  ResourceId resourceId;
+  uint64_t byteOffset = 0;
+  uint32_t eventId = 0;
+  bytebuf data;
+};
+
+struct TextureDataOverride
+{
+  ResourceId resourceId;
+  Subresource sub;
+  uint32_t eventId = 0;
+  bytebuf data;
+};
+
 class IRemoteDriver
 {
 public:
@@ -214,6 +230,21 @@ public:
   virtual void FreeTargetResource(ResourceId id) = 0;
   virtual void ClearReplayCache() = 0;
   virtual void ReloadShaderDebugInformation() = 0;
+
+  virtual RDResult InjectBufferData(ResourceId resourceId, uint64_t byteOffset, const bytebuf &data,
+                                    uint32_t eventId)
+  {
+    return RDResult(ResultCode::APIUnsupported,
+                    "Buffer data injection is not supported by this replay backend");
+  }
+  virtual RDResult InjectTextureData(ResourceId resourceId, const Subresource &sub,
+                                     const bytebuf &data, uint32_t eventId)
+  {
+    return RDResult(ResultCode::APIUnsupported,
+                    "Texture data injection is not supported by this replay backend");
+  }
+  virtual void ClearDataInjections() {}
+  virtual void ApplyDataOverridesAtEvent(uint32_t eventId) {}
 
   virtual rdcarray<GPUCounter> EnumerateCounters() = 0;
   virtual CounterDescription DescribeCounter(GPUCounter counterID) = 0;

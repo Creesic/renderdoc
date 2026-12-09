@@ -22,6 +22,7 @@ from renderdoc_mcp.analysis import (
     deep_diff,
     diff_pipeline_snapshots,
     diff_texture_analysis,
+    decode_texture_pixels,
     draw_visibility_analysis,
     find_texture_description,
     mip_dims,
@@ -33,6 +34,7 @@ from renderdoc_mcp.imaging import (
     describe_texture,
     save_texture_as_png_bytes,
 )
+from renderdoc_mcp.texture_diff import spatial_texture_diff
 from renderdoc_mcp.mesh_decode import (
     decode_mesh_inputs as decode_mesh_inputs_core,
     decode_post_vs_outputs as decode_post_vs_outputs_core,
@@ -59,6 +61,7 @@ from renderdoc_mcp.isolated_replay import (
     run_shader_debug_worker,
 )
 from renderdoc_mcp.structured import serialize_chunk
+from renderdoc_mcp import f2_export, f2_layers
 
 import logging
 _log = logging.getLogger("renderdoc_mcp.server")
@@ -278,6 +281,59 @@ def _stage_from_string(rd: Any, name: str) -> Any | None:
     if hasattr(rd.ShaderStage, key.title()):
         return getattr(rd.ShaderStage, key.title())
     return None
+
+
+def _shader_encoding_from_string(rd: Any, name: str) -> Any | None:
+    key = name.strip().lower().replace("-", "").replace("_", "")
+    for candidate in dir(rd.ShaderEncoding):
+        if candidate.lower().replace("_", "") == key:
+            return getattr(rd.ShaderEncoding, candidate)
+    return None
+
+
+def _resource_description(controller: Any, rid: Any) -> Any | None:
+    for resource in controller.GetResources():
+        if getattr(resource, "resourceId", None) == rid:
+            return resource
+    return None
+
+
+def _override_rows(sess: Any) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for override in sess.replay_overrides.values():
+        row = {key: value for key, value in override.items() if key not in ("original", "replacement")}
+        original = override["original"]
+        replacement = override["replacement"]
+        row["original_resource_id"] = rdutil.rid_str(original)
+        row["replacement_resource_id"] = rdutil.rid_str(replacement)
+        original_name = rdutil.resource_name_for(sess.controller, original)
+        replacement_name = rdutil.resource_name_for(sess.controller, replacement)
+        if original_name:
+            row["original_resource_name"] = original_name
+        if replacement_name:
+            row["replacement_resource_name"] = replacement_name
+        rows.append(row)
+    return rows
+
+
+def _store_override(sess: Any, override: dict[str, Any], event_id: int) -> None:
+    key = rdutil.rid_str(override["original"])
+    previous = sess.replay_overrides.get(key)
+    sess.controller.ReplaceResource(override["original"], override["replacement"])
+    try:
+        sessions.set_frame_event(sess, int(event_id), True)
+    except Exception:
+        if previous is None:
+            sess.controller.RemoveReplacement(override["original"])
+        else:
+            sess.controller.ReplaceResource(previous["original"], previous["replacement"])
+        raise
+    sess.replay_overrides[key] = override
+    if previous is not None and previous.get("owned_target"):
+        try:
+            sess.controller.FreeTargetResource(previous["replacement"])
+        except Exception:
+            _log.exception("override: failed to free superseded target resource %s", key)
 
 
 def _select_constant_block(cb_blocks: list, slot: int) -> tuple[Any | None, int]:
@@ -510,6 +566,219 @@ def build_mcp() -> FastMCP:
                         "marker_stack": ie.marker_stack,
                     }
                 return R.ok({"capture_id": capture_id, "event_id": int(event_id), "action": summary})
+
+            return await asyncio.get_running_loop().run_in_executor(_replay_executor, _go)
+
+    @mcp.tool()
+    async def apply_resource_override(
+        capture_id: str,
+        event_id: int,
+        original_resource_id: str,
+        replacement_resource_id: str,
+    ) -> dict[str, Any]:
+        """Temporarily substitute a captured resource and rerender.
+
+        This is capture-session scoped and works for compatible texture/buffer bindings and for
+        explicit sampler objects. It never modifies the .rdc file.
+        """
+        async with replay_execution():
+
+            def _go() -> dict[str, Any]:
+                rd = rdutil.get_renderdoc()
+                sess = sessions.get(capture_id)
+                if sess is None:
+                    return R.err("unknown_capture", capture_id)
+                try:
+                    original = rdutil.parse_resource_id(original_resource_id)
+                    replacement = rdutil.parse_resource_id(replacement_resource_id)
+                except ValueError as ex:
+                    return R.err("bad_resource_id", str(ex))
+                if original == rd.ResourceId.Null() or replacement == rd.ResourceId.Null():
+                    return R.err("bad_resource_id", "override resource ids cannot be Null")
+                if original == replacement:
+                    return R.err("bad_override", "original and replacement resources are identical")
+                original_desc = _resource_description(sess.controller, original)
+                replacement_desc = _resource_description(sess.controller, replacement)
+                if original_desc is None or replacement_desc is None:
+                    return R.err("unknown_resource", "original or replacement is not in this capture")
+                original_type = rdutil.enum_name(getattr(original_desc, "type", None))
+                replacement_type = rdutil.enum_name(getattr(replacement_desc, "type", None))
+                if original_type != replacement_type:
+                    return R.err(
+                        "incompatible_override",
+                        "resource types differ: {} vs {}".format(original_type, replacement_type),
+                    )
+                try:
+                    sessions.set_frame_event(sess, int(event_id))
+                    _store_override(
+                        sess,
+                        {
+                            "kind": "resource",
+                            "original": original,
+                            "replacement": replacement,
+                            "owned_target": False,
+                            "resource_type": original_type,
+                        },
+                        int(event_id),
+                    )
+                except Exception as ex:
+                    return R.err("apply_resource_override_failed", str(ex))
+                return R.ok(
+                    {
+                        "capture_id": capture_id,
+                        "event_id": int(event_id),
+                        "rerendered": True,
+                        "overrides": _override_rows(sess),
+                    }
+                )
+
+            return await asyncio.get_running_loop().run_in_executor(_replay_executor, _go)
+
+    @mcp.tool()
+    async def apply_shader_override(
+        capture_id: str,
+        event_id: int,
+        stage: str,
+        source: str = "",
+        source_path: str | None = None,
+        entry_point: str = "main",
+        encoding: str = "HLSL",
+        original_shader_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Compile a temporary target shader, substitute it at an event, and rerender."""
+        async with replay_execution():
+
+            def _go() -> dict[str, Any]:
+                rd = rdutil.get_renderdoc()
+                sess = sessions.get(capture_id)
+                if sess is None:
+                    return R.err("unknown_capture", capture_id)
+                shader_stage = _stage_from_string(rd, stage)
+                shader_encoding = _shader_encoding_from_string(rd, encoding)
+                if shader_stage is None:
+                    return R.err("bad_shader_stage", stage)
+                if shader_encoding is None:
+                    return R.err("bad_shader_encoding", encoding)
+                if bool(source) == bool(source_path):
+                    return R.err("bad_shader_source", "provide exactly one of source or source_path")
+                try:
+                    shader_source = source.encode("utf-8")
+                    if source_path:
+                        with open(source_path, "rb") as handle:
+                            shader_source = handle.read(4_194_305)
+                    if not shader_source or len(shader_source) > 4_194_304:
+                        return R.err("bad_shader_source", "shader source must be 1 to 4194304 bytes")
+                    sessions.set_frame_event(sess, int(event_id))
+                    if original_shader_id:
+                        original = rdutil.parse_resource_id(original_shader_id)
+                    else:
+                        reflection = sess.controller.GetPipelineState().GetShaderReflection(shader_stage)
+                        if reflection is None:
+                            return R.err("no_shader", "no {} shader is bound at event {}".format(stage, event_id))
+                        original = getattr(reflection, "resourceId", rd.ResourceId.Null())
+                    if original == rd.ResourceId.Null():
+                        return R.err("no_shader", "could not resolve the original shader resource")
+                    replacement, messages = sess.controller.BuildTargetShader(
+                        entry_point,
+                        shader_encoding,
+                        shader_source,
+                        rd.ShaderCompileFlags(),
+                        shader_stage,
+                    )
+                    if replacement == rd.ResourceId.Null():
+                        return R.err("shader_compile_failed", str(messages))
+                    try:
+                        _store_override(
+                            sess,
+                            {
+                                "kind": "shader",
+                                "original": original,
+                                "replacement": replacement,
+                                "owned_target": True,
+                                "stage": rdutil.enum_name(shader_stage),
+                                "encoding": rdutil.enum_name(shader_encoding),
+                                "entry_point": entry_point,
+                            },
+                            int(event_id),
+                        )
+                    except Exception:
+                        sess.controller.FreeTargetResource(replacement)
+                        raise
+                except ValueError as ex:
+                    return R.err("bad_resource_id", str(ex))
+                except Exception as ex:
+                    return R.err("apply_shader_override_failed", str(ex))
+                return R.ok(
+                    {
+                        "capture_id": capture_id,
+                        "event_id": int(event_id),
+                        "rerendered": True,
+                        "compiler_messages": str(messages),
+                        "overrides": _override_rows(sess),
+                    }
+                )
+
+            return await asyncio.get_running_loop().run_in_executor(_replay_executor, _go)
+
+    @mcp.tool()
+    async def list_replay_overrides(capture_id: str) -> dict[str, Any]:
+        """List temporary resource/shader substitutions active in a capture session."""
+        async with replay_execution():
+
+            def _go() -> dict[str, Any]:
+                sess = sessions.get(capture_id)
+                if sess is None:
+                    return R.err("unknown_capture", capture_id)
+                return R.ok({"capture_id": capture_id, "overrides": _override_rows(sess)})
+
+            return await asyncio.get_running_loop().run_in_executor(_replay_executor, _go)
+
+    @mcp.tool()
+    async def clear_replay_overrides(
+        capture_id: str,
+        original_resource_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Remove one or all temporary substitutions and rerender the current event."""
+        async with replay_execution():
+
+            def _go() -> dict[str, Any]:
+                sess = sessions.get(capture_id)
+                if sess is None:
+                    return R.err("unknown_capture", capture_id)
+                try:
+                    keys = list(sess.replay_overrides)
+                    if original_resource_id is not None:
+                        key = rdutil.rid_str(rdutil.parse_resource_id(original_resource_id))
+                        if key not in sess.replay_overrides:
+                            return R.err("unknown_override", key)
+                        keys = [key]
+                    cleared: list[str] = []
+                    cleanup_warnings: list[str] = []
+                    for key in keys:
+                        override = sess.replay_overrides[key]
+                        sess.controller.RemoveReplacement(override["original"])
+                        del sess.replay_overrides[key]
+                        if override.get("owned_target"):
+                            try:
+                                sess.controller.FreeTargetResource(override["replacement"])
+                            except Exception as ex:
+                                cleanup_warnings.append("{}: {}".format(key, ex))
+                        cleared.append(key)
+                    if cleared and sess.current_event_id:
+                        sessions.set_frame_event(sess, sess.current_event_id, True)
+                except ValueError as ex:
+                    return R.err("bad_resource_id", str(ex))
+                except Exception as ex:
+                    return R.err("clear_replay_overrides_failed", str(ex))
+                out: dict[str, Any] = {
+                    "capture_id": capture_id,
+                    "cleared_original_resource_ids": cleared,
+                    "rerendered": bool(cleared and sess.current_event_id),
+                    "overrides": _override_rows(sess),
+                }
+                if cleanup_warnings:
+                    out["cleanup_warnings"] = cleanup_warnings
+                return R.ok(out)
 
             return await asyncio.get_running_loop().run_in_executor(_replay_executor, _go)
 
@@ -1658,6 +1927,102 @@ def build_mcp() -> FastMCP:
             return await asyncio.get_running_loop().run_in_executor(_replay_executor, _go)
 
     @mcp.tool()
+    async def diff_textures(
+        good_capture_id: str,
+        good_event_id: int,
+        good_resource_id: str,
+        bad_capture_id: str,
+        bad_event_id: int,
+        bad_resource_id: str,
+        good_mip: int = 0,
+        bad_mip: int = 0,
+        good_slice: int = 0,
+        bad_slice: int = 0,
+        good_sample: int = 0,
+        bad_sample: int = 0,
+        tolerance: float = 1e-5,
+        max_pixels: int = 1_048_576,
+        include_heatmap: bool = True,
+        heatmap_max_dimension: int = 512,
+        heatmap_path: str | None = None,
+    ) -> dict[str, Any]:
+        """Pixel-wise texture diff with mismatch bounds, channel deltas, heatmap, and alignment hint."""
+        async with replay_execution():
+
+            def _go() -> dict[str, Any]:
+                rd = rdutil.get_renderdoc()
+                good = sessions.get(good_capture_id)
+                bad = sessions.get(bad_capture_id)
+                if good is None or bad is None:
+                    return R.err("unknown_capture", "good or bad capture_id invalid")
+                pixel_limit = max(1, min(int(max_pixels), 4_194_304))
+                try:
+                    good_rid = rdutil.parse_resource_id(good_resource_id)
+                    bad_rid = rdutil.parse_resource_id(bad_resource_id)
+                except ValueError as ex:
+                    return R.err("bad_resource_id", str(ex))
+
+                def fetch(sess: Any, event_id: int, rid: Any, mip: int, slice_index: int, sample: int) -> tuple[Any, int, int, list[Any]]:
+                    sessions.set_frame_event(sess, int(event_id))
+                    tex = find_texture_description(sess.controller, rid)
+                    if tex is None:
+                        raise ValueError("{} is not a texture".format(rdutil.rid_str(rid)))
+                    width, height = mip_dims(int(tex.width), int(tex.height), int(mip))
+                    raw = sess.controller.GetTextureData(rid, rd.Subresource(int(mip), int(slice_index), int(sample)))
+                    _, _, pixels = decode_texture_pixels(
+                        tex, raw, width=width, height=height, max_pixels=pixel_limit
+                    )
+                    return tex, width, height, pixels
+
+                try:
+                    good_tex, good_width, good_height, good_pixels = fetch(
+                        good, good_event_id, good_rid, good_mip, good_slice, good_sample
+                    )
+                    bad_tex, bad_width, bad_height, bad_pixels = fetch(
+                        bad, bad_event_id, bad_rid, bad_mip, bad_slice, bad_sample
+                    )
+                    diff = spatial_texture_diff(
+                        good_pixels,
+                        good_width,
+                        good_height,
+                        bad_pixels,
+                        bad_width,
+                        bad_height,
+                        tolerance=float(tolerance),
+                        heatmap_max_dimension=int(heatmap_max_dimension),
+                    )
+                    png = diff.pop("heatmap_png")
+                    if heatmap_path:
+                        with open(heatmap_path, "wb") as handle:
+                            handle.write(png)
+                        diff["heatmap_path"] = heatmap_path
+                    elif include_heatmap:
+                        diff["heatmap_base64"] = base64.b64encode(png).decode("ascii")
+                        diff["heatmap_format"] = "png"
+                    diff["good"] = {
+                        "capture_id": good_capture_id,
+                        "event_id": int(good_event_id),
+                        "resource_id": good_resource_id,
+                        "resource_name": rdutil.resource_name_for(good.controller, good_rid),
+                        "dimensions": {"width": good_width, "height": good_height},
+                        "format": rdutil.enum_name(good_tex.format.type),
+                    }
+                    diff["bad"] = {
+                        "capture_id": bad_capture_id,
+                        "event_id": int(bad_event_id),
+                        "resource_id": bad_resource_id,
+                        "resource_name": rdutil.resource_name_for(bad.controller, bad_rid),
+                        "dimensions": {"width": bad_width, "height": bad_height},
+                        "format": rdutil.enum_name(bad_tex.format.type),
+                    }
+                    diff["tolerance"] = float(tolerance)
+                    return R.ok(diff)
+                except Exception as ex:
+                    return R.err("diff_textures_failed", str(ex))
+
+            return await asyncio.get_running_loop().run_in_executor(_replay_executor, _go)
+
+    @mcp.tool()
     async def decode_mesh_inputs(
         capture_id: str,
         event_id: int,
@@ -2521,6 +2886,377 @@ def build_mcp() -> FastMCP:
                 return R.err("find_corresponding_draws_timeout", str(ex))
             except IsolatedReplayError as ex:
                 return R.err("find_corresponding_draws_worker_failed", str(ex))
+
+    @mcp.tool()
+    async def export_f2_bundle(
+        capture_id: str,
+        out_dir: str,
+        include_layers: bool = False,
+        dump_shaders: bool = True,
+        dump_textures: bool = True,
+        max_textures: int = 192,
+        max_draws: int = 0,
+    ) -> dict[str, Any]:
+        """Export a Plume-F2-style diagnostic bundle (f2_capture.log, deduplicated shaders &
+        textures, and optional per-pass layers) from an open RenderDoc capture."""
+        async with replay_execution():
+
+            def _go() -> dict[str, Any]:
+                rd = rdutil.get_renderdoc()
+                sess = sessions.get(capture_id)
+                if sess is None:
+                    return R.err("unknown_capture", capture_id)
+                try:
+                    summary = f2_export.export_f2_bundle(
+                        rd,
+                        sess.controller,
+                        out_dir,
+                        capture_path=sess.path,
+                        api_name=enum_api(rd, sess.controller),
+                        include_layers=bool(include_layers),
+                        dump_shaders=bool(dump_shaders),
+                        dump_textures=bool(dump_textures),
+                        max_textures=max(0, int(max_textures)),
+                        max_draws=max(0, int(max_draws)),
+                    )
+                    sess.current_event_id = None
+                    return R.ok(summary)
+                except Exception as ex:
+                    return R.err("export_f2_bundle_failed", str(ex))
+
+            return await asyncio.get_running_loop().run_in_executor(_replay_executor, _go)
+
+    @mcp.tool()
+    async def export_pass_layers(
+        capture_id: str,
+        out_dir: str,
+        save_pngs: bool = True,
+    ) -> dict[str, Any]:
+        """Export per-pass render-target layers (capture.json + deduplicated sNNN.raw + optional PNGs)
+        in XboxHWRE frame-capture v0 format."""
+        async with replay_execution():
+
+            def _go() -> dict[str, Any]:
+                rd = rdutil.get_renderdoc()
+                sess = sessions.get(capture_id)
+                if sess is None:
+                    return R.err("unknown_capture", capture_id)
+                try:
+                    summary = f2_export.export_pass_layers(
+                        rd,
+                        sess.controller,
+                        out_dir,
+                        capture_path=sess.path,
+                        api_name=enum_api(rd, sess.controller),
+                        save_pngs=bool(save_pngs),
+                    )
+                    sess.current_event_id = None
+                    return R.ok(summary)
+                except Exception as ex:
+                    return R.err("export_pass_layers_failed", str(ex))
+
+            return await asyncio.get_running_loop().run_in_executor(_replay_executor, _go)
+
+    @mcp.tool()
+    async def inject_buffer_data(
+        capture_id: str,
+        resource_id: str,
+        data_hex: str | None = None,
+        data_file: str | None = None,
+        byte_offset: int = 0,
+        event_id: int = 0,
+        replay_event_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Inject arbitrary raw bytes into a captured buffer during replay (D3D12, Vulkan, D3D11).
+
+        Provide either ``data_hex`` or ``data_file``. ``event_id=0`` applies right after initial
+        contents at frame start; ``event_id>0`` applies right before that event executes.
+        Optionally pass ``replay_event_id`` to immediately re-replay to that event.
+        """
+        async with replay_execution():
+
+            def _go() -> dict[str, Any]:
+                from pathlib import Path
+
+                rd = rdutil.get_renderdoc()
+                sess = sessions.get(capture_id)
+                if sess is None:
+                    return R.err("unknown_capture", capture_id)
+                if not hasattr(sess.controller, "InjectBufferData"):
+                    return R.err(
+                        "unsupported_pymodules",
+                        "This pymodules build does not expose InjectBufferData; rebuild RenderDoc.",
+                    )
+                try:
+                    rid = rdutil.parse_resource_id(resource_id)
+                except ValueError as ex:
+                    return R.err("bad_resource_id", str(ex))
+                if data_file:
+                    raw = Path(data_file).read_bytes()
+                elif data_hex is not None:
+                    try:
+                        raw = bytes.fromhex(data_hex.replace(" ", "").replace("\n", ""))
+                    except ValueError as ex:
+                        return R.err("bad_data_hex", str(ex))
+                else:
+                    return R.err("missing_data", "Provide either data_hex or data_file")
+                res = sess.controller.InjectBufferData(rid, int(byte_offset), raw, int(event_id))
+                if hasattr(res, "OK") and not res.OK():
+                    msg = res.Message() if hasattr(res, "Message") else str(res)
+                    return R.err("inject_buffer_failed", str(msg))
+                sess.current_event_id = None
+                if replay_event_id is not None:
+                    sessions.set_frame_event(sess, int(replay_event_id), force=True)
+                return R.ok(
+                    {
+                        "resource_id": rdutil.rid_str(rid),
+                        "byte_offset": int(byte_offset),
+                        "bytes_injected": len(raw),
+                        "event_id": int(event_id),
+                        "replayed_to": replay_event_id,
+                    }
+                )
+
+            return await asyncio.get_running_loop().run_in_executor(_replay_executor, _go)
+
+    @mcp.tool()
+    async def inject_texture_data(
+        capture_id: str,
+        resource_id: str,
+        data_file: str | None = None,
+        data_hex: str | None = None,
+        mip: int = 0,
+        slice: int = 0,
+        sample: int = 0,
+        event_id: int = 0,
+        guest_format: str | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        pitch: int = 0,
+        swizzled: bool = False,
+        target_rgba_order: bool = False,
+        replay_event_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Inject arbitrary raw pixel bytes into a captured texture subresource during replay
+        (D3D12, Vulkan, D3D11).
+
+        Provide raw native-format bytes via ``data_file`` or ``data_hex``, OR pass ``guest_format``
+        (``A8R8G8B8``, ``X8R8G8B8``, ``R5G6B5``, ``R8G8B8A8``) with ``width``/``height`` to unpack
+        (and optionally NV2A de-swizzle) into BGRA8 (or RGBA8 when ``target_rgba_order=True``).
+        """
+        async with replay_execution():
+
+            def _go() -> dict[str, Any]:
+                from pathlib import Path
+
+                rd = rdutil.get_renderdoc()
+                sess = sessions.get(capture_id)
+                if sess is None:
+                    return R.err("unknown_capture", capture_id)
+                if not hasattr(sess.controller, "InjectTextureData"):
+                    return R.err(
+                        "unsupported_pymodules",
+                        "This pymodules build does not expose InjectTextureData; rebuild RenderDoc.",
+                    )
+                try:
+                    rid = rdutil.parse_resource_id(resource_id)
+                except ValueError as ex:
+                    return R.err("bad_resource_id", str(ex))
+                if data_file:
+                    raw = Path(data_file).read_bytes()
+                elif data_hex is not None:
+                    try:
+                        raw = bytes.fromhex(data_hex.replace(" ", "").replace("\n", ""))
+                    except ValueError as ex:
+                        return R.err("bad_data_hex", str(ex))
+                else:
+                    return R.err("missing_data", "Provide either data_file or data_hex")
+
+                upload_bytes = raw
+                if guest_format:
+                    if not width or not height:
+                        return R.err(
+                            "missing_dimensions",
+                            "width and height are required when guest_format is specified",
+                        )
+                    spec = f2_layers.SurfaceFile(
+                        path=Path(data_file or "<inline>"),
+                        width=int(width),
+                        height=int(height),
+                        fmt=guest_format.upper(),
+                        pitch=int(pitch),
+                        swizzled=bool(swizzled),
+                    )
+                    try:
+                        upload_bytes = f2_layers.unpack_surface_to_bgra8(spec, raw)
+                    except ValueError as ex:
+                        return R.err("unpack_failed", str(ex))
+                    if target_rgba_order:
+                        upload_bytes = f2_layers.bgra8_to_rgba8(upload_bytes)
+
+                sub = rd.Subresource(int(mip), int(slice), int(sample))
+                res = sess.controller.InjectTextureData(rid, sub, upload_bytes, int(event_id))
+                if hasattr(res, "OK") and not res.OK():
+                    msg = res.Message() if hasattr(res, "Message") else str(res)
+                    return R.err("inject_texture_failed", str(msg))
+                sess.current_event_id = None
+                if replay_event_id is not None:
+                    sessions.set_frame_event(sess, int(replay_event_id), force=True)
+                return R.ok(
+                    {
+                        "resource_id": rdutil.rid_str(rid),
+                        "mip": int(mip),
+                        "slice": int(slice),
+                        "bytes_injected": len(upload_bytes),
+                        "event_id": int(event_id),
+                        "replayed_to": replay_event_id,
+                    }
+                )
+
+            return await asyncio.get_running_loop().run_in_executor(_replay_executor, _go)
+
+    @mcp.tool()
+    async def clear_data_injections(
+        capture_id: str,
+        replay_event_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Clear all active buffer and texture data injections registered via
+        ``inject_buffer_data`` / ``inject_texture_data``."""
+        async with replay_execution():
+
+            def _go() -> dict[str, Any]:
+                sess = sessions.get(capture_id)
+                if sess is None:
+                    return R.err("unknown_capture", capture_id)
+                if hasattr(sess.controller, "ClearDataInjections"):
+                    sess.controller.ClearDataInjections()
+                sess.current_event_id = None
+                if replay_event_id is not None:
+                    sessions.set_frame_event(sess, int(replay_event_id), force=True)
+                return R.ok({"cleared": True, "replayed_to": replay_event_id})
+
+            return await asyncio.get_running_loop().run_in_executor(_replay_executor, _go)
+
+    @mcp.tool()
+    async def inject_pass_from_list(
+        capture_id: str,
+        inject_list_path: str,
+        pass_ordinal: int,
+        export_out_dir: str | None = None,
+    ) -> dict[str, Any]:
+        """Apply an ``xboxhwre-inject 0`` pass-injection file to a render-target pass in this
+        capture, re-replay the pass, and optionally export per-pass layers."""
+        async with replay_execution():
+
+            def _go() -> dict[str, Any]:
+                from pathlib import Path
+
+                rd = rdutil.get_renderdoc()
+                sess = sessions.get(capture_id)
+                if sess is None:
+                    return R.err("unknown_capture", capture_id)
+                if not hasattr(sess.controller, "InjectTextureData"):
+                    return R.err(
+                        "unsupported_pymodules",
+                        "This pymodules build does not expose InjectTextureData; rebuild RenderDoc.",
+                    )
+                list_file = Path(inject_list_path)
+                try:
+                    parsed = f2_layers.parse_inject_list(
+                        list_file.read_text(encoding="utf-8"), base_dir=list_file.parent
+                    )
+                except Exception as ex:
+                    return R.err("parse_inject_list_failed", str(ex))
+
+                pinj = parsed.get_pass(int(pass_ordinal))
+                if pinj is None:
+                    return R.err(
+                        "pass_not_in_inject_list",
+                        f"Pass ordinal {pass_ordinal} not present in {inject_list_path}",
+                    )
+
+                passes = f2_export.collect_render_passes(rd, sess.controller)
+                matching = [p for p in passes if p["ordinal"] == int(pass_ordinal)]
+                if not matching:
+                    return R.err(
+                        "pass_not_found",
+                        f"Pass ordinal {pass_ordinal} not found (capture has {len(passes)} passes)",
+                    )
+                pinfo = matching[0]
+                ev_start = int(pinfo["event_start"])
+                ev_end = int(pinfo["event_end"])
+                tex_map = f2_export._tex_lookup(rd, sess.controller)
+
+                def _upload_spec(rid_str: str, spec: f2_layers.SurfaceFile) -> dict[str, Any]:
+                    tdesc = tex_map.get(rid_str)
+                    fmt_name = f2_export._format_name(tdesc) if tdesc is not None else ""
+                    raw = spec.path.read_bytes()
+                    bgra = f2_layers.unpack_surface_to_bgra8(spec, raw)
+                    payload = f2_layers.bgra8_to_rgba8(bgra) if "R8G8B8A8" in fmt_name.upper() else bgra
+                    rid = rdutil.parse_resource_id(rid_str)
+                    sub = rd.Subresource(0, 0, 0)
+                    res = sess.controller.InjectTextureData(rid, sub, payload, ev_start)
+                    if hasattr(res, "OK") and not res.OK():
+                        raise RuntimeError(res.Message() if hasattr(res, "Message") else str(res))
+                    return {
+                        "resource_id": rid_str,
+                        "file": str(spec.path),
+                        "bytes": len(payload),
+                        "format": fmt_name,
+                    }
+
+                applied: list[dict[str, Any]] = []
+                try:
+                    if pinj.before is not None and pinfo["target_ids"]:
+                        applied.append({"slot": "before", **_upload_spec(pinfo["target_ids"][0], pinj.before)})
+
+                    if pinj.inputs:
+                        sessions.set_frame_event(sess, ev_start, force=True)
+                        pipe = sess.controller.GetPipelineState()
+                        ro_descs = list(pipe.GetReadOnlyResources(rd.ShaderStage.Pixel, True) or [])
+                        for stage_idx, spec in pinj.inputs:
+                            if 0 <= stage_idx < len(ro_descs):
+                                desc_obj = getattr(ro_descs[stage_idx], "descriptor", ro_descs[stage_idx])
+                                rid = getattr(desc_obj, "resource", None)
+                                if f2_export._is_valid_rid(rd, rid):
+                                    applied.append(
+                                        {
+                                            "slot": f"input:{stage_idx}",
+                                            **_upload_spec(f2_export._rid_str(rd, rid), spec),
+                                        }
+                                    )
+                except Exception as ex:
+                    return R.err("inject_pass_failed", str(ex))
+
+                sess.current_event_id = None
+                sessions.set_frame_event(sess, ev_end, force=True)
+                exported = None
+                if export_out_dir:
+                    exported = f2_export.export_pass_layers(
+                        rd,
+                        sess.controller,
+                        export_out_dir,
+                        capture_path=sess.path,
+                        api_name=enum_api(rd, sess.controller),
+                        save_pngs=True,
+                        injected_ordinals={int(pass_ordinal)},
+                    )
+                    sess.current_event_id = None
+
+                return R.ok(
+                    {
+                        "pass_ordinal": int(pass_ordinal),
+                        "event_start": ev_start,
+                        "event_end": ev_end,
+                        "applied": applied,
+                        "unapplied_consts": [
+                            {"name": n, "value": f"0x{v:08X}"} for n, v in pinj.consts
+                        ],
+                        "exported_layers": exported,
+                    }
+                )
+
+            return await asyncio.get_running_loop().run_in_executor(_replay_executor, _go)
 
     return mcp
 

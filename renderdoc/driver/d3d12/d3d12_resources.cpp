@@ -31,7 +31,8 @@
 #include "d3d12_shader_cache.h"
 
 GPUAddressRangeTracker WrappedID3D12Resource::m_Addresses;
-std::map<WrappedID3D12PipelineState::DXBCKey, WrappedID3D12Shader *> WrappedID3D12Shader::m_Shaders;
+std::map<std::pair<ResourceId, WrappedID3D12PipelineState::DXBCKey>, WrappedID3D12Shader *>
+    WrappedID3D12Shader::m_Shaders;
 bool WrappedID3D12Shader::m_InternalResources = false;
 int32_t WrappedID3D12CommandAllocator::m_ResetEnabled = 1;
 
@@ -637,12 +638,12 @@ void WrappedID3D12PipelineState::ShaderEntry::BuildReflection()
   m_Details->resourceId = GetResourceID();
 }
 
-void WrappedID3D12PipelineState::ShaderEntry::ReloadShaderDebugInformation()
+void WrappedID3D12PipelineState::ShaderEntry::ReloadShaderDebugInformation(WrappedID3D12Device *device)
 {
   for(auto it = m_Shaders.begin(); it != m_Shaders.end(); ++it)
   {
     ShaderEntry *shad = it->second;
-    if(ResourceIDGen::IsReplayOnlyID(shad->GetResourceID()))
+    if(shad->m_pDevice != device || ResourceIDGen::IsReplayOnlyID(shad->GetResourceID()))
       continue;
     shad->Reload();
   }

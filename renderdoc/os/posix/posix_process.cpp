@@ -1056,6 +1056,11 @@ uint32_t Process::GetCurrentPID()
   return (uint32_t)getpid();
 }
 
+void Process::PlayNotificationBeep()
+{
+  // no audible notification on POSIX
+}
+
 void Process::Shutdown()
 {
   // delete all items in the freeChildren list

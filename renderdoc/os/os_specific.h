@@ -87,6 +87,8 @@ void *LoadModule(const rdcstr &module);
 void *GetFunctionAddress(void *module, const rdcstr &function);
 uint32_t GetCurrentPID();
 
+void PlayNotificationBeep();
+
 void Shutdown();
 };
 

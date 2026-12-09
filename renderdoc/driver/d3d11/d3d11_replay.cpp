@@ -2696,6 +2696,392 @@ void D3D11Replay::RemoveReplacement(ResourceId id)
   ClearPostVSCache();
 }
 
+RDResult D3D11Replay::InjectBufferData(ResourceId resourceId, uint64_t byteOffset,
+                                            const bytebuf &data, uint32_t eventId)
+{
+  RDResult ret;
+  if(data.empty())
+  {
+    ret.code = ResultCode::InvalidParameter;
+    ret.message = "InjectBufferData: data must be non-empty";
+    return ret;
+  }
+
+  auto it = WrappedID3D11Buffer::m_BufferList.find(resourceId);
+  if(it == WrappedID3D11Buffer::m_BufferList.end() || it->second.m_Buffer == NULL)
+  {
+    ret.code = ResultCode::InvalidParameter;
+    ret.message =
+        StringFormat::Fmt("InjectBufferData: unknown buffer %s", ToStr(resourceId).c_str());
+    return ret;
+  }
+
+  D3D11_BUFFER_DESC desc = {};
+  it->second.m_Buffer->GetDesc(&desc);
+  if(byteOffset > desc.ByteWidth || data.size() > desc.ByteWidth - byteOffset)
+  {
+    ret.code = ResultCode::InvalidParameter;
+    ret.message = StringFormat::Fmt(
+        "InjectBufferData: write [%llu, %llu) exceeds buffer width %u", byteOffset,
+        byteOffset + data.size(), desc.ByteWidth);
+    return ret;
+  }
+
+  for(BufferDataOverride &ov : m_BufferOverrides)
+  {
+    if(ov.resourceId == resourceId && ov.byteOffset == byteOffset && ov.eventId == eventId)
+    {
+      ov.data = data;
+      ret.code = ResultCode::Succeeded;
+      return ret;
+    }
+  }
+
+  BufferDataOverride ov;
+  ov.resourceId = resourceId;
+  ov.byteOffset = byteOffset;
+  ov.eventId = eventId;
+  ov.data = data;
+  m_BufferOverrides.push_back(std::move(ov));
+
+  ret.code = ResultCode::Succeeded;
+  return ret;
+}
+
+RDResult D3D11Replay::InjectTextureData(ResourceId resourceId, const Subresource &sub,
+                                             const bytebuf &data, uint32_t eventId)
+{
+  RDResult ret;
+  if(data.empty())
+  {
+    ret.code = ResultCode::InvalidParameter;
+    ret.message = "InjectTextureData: data must be non-empty";
+    return ret;
+  }
+
+  uint32_t w = 0, h = 0, d = 1, mips = 1, slices = 1, samples = 1;
+  DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
+  bool found = false;
+
+  if(WrappedID3D11Texture1D::m_TextureList.find(resourceId) !=
+     WrappedID3D11Texture1D::m_TextureList.end())
+  {
+    D3D11_TEXTURE1D_DESC desc = {};
+    WrappedID3D11Texture1D::m_TextureList[resourceId].m_Texture->GetDesc(&desc);
+    w = desc.Width;
+    h = 1;
+    d = 1;
+    mips = desc.MipLevels ? desc.MipLevels : CalcNumMips(w, 1, 1);
+    slices = desc.ArraySize;
+    fmt = desc.Format;
+    found = true;
+  }
+  else if(WrappedID3D11Texture2D1::m_TextureList.find(resourceId) !=
+          WrappedID3D11Texture2D1::m_TextureList.end())
+  {
+    D3D11_TEXTURE2D_DESC desc = {};
+    WrappedID3D11Texture2D1::m_TextureList[resourceId].m_Texture->GetDesc(&desc);
+    w = desc.Width;
+    h = desc.Height;
+    d = 1;
+    mips = desc.MipLevels ? desc.MipLevels : CalcNumMips(w, h, 1);
+    slices = desc.ArraySize;
+    samples = desc.SampleDesc.Count;
+    fmt = desc.Format;
+    found = true;
+  }
+  else if(WrappedID3D11Texture3D1::m_TextureList.find(resourceId) !=
+          WrappedID3D11Texture3D1::m_TextureList.end())
+  {
+    D3D11_TEXTURE3D_DESC desc = {};
+    WrappedID3D11Texture3D1::m_TextureList[resourceId].m_Texture->GetDesc(&desc);
+    w = desc.Width;
+    h = desc.Height;
+    d = desc.Depth;
+    mips = desc.MipLevels ? desc.MipLevels : CalcNumMips(w, h, d);
+    slices = 1;
+    fmt = desc.Format;
+    found = true;
+  }
+
+  if(!found)
+  {
+    ret.code = ResultCode::InvalidParameter;
+    ret.message =
+        StringFormat::Fmt("InjectTextureData: unknown texture %s", ToStr(resourceId).c_str());
+    return ret;
+  }
+
+  if(samples > 1)
+  {
+    ret.code = ResultCode::APIUnsupported;
+    ret.message = "InjectTextureData: multisampled textures are not supported";
+    return ret;
+  }
+
+  if(sub.mip >= mips || sub.slice >= slices)
+  {
+    ret.code = ResultCode::InvalidParameter;
+    ret.message = StringFormat::Fmt(
+        "InjectTextureData: subresource (mip=%u, slice=%u) out of range (mips=%u, slices=%u)",
+        sub.mip, sub.slice, mips, slices);
+    return ret;
+  }
+
+  uint32_t mipW = RDCMAX(1U, w >> sub.mip);
+  uint32_t mipH = RDCMAX(1U, h >> sub.mip);
+  uint32_t mipD = RDCMAX(1U, d >> sub.mip);
+  uint64_t expectedBytes = GetByteSize(mipW, mipH, mipD, fmt, 0);
+  if(data.size() < expectedBytes)
+  {
+    ret.code = ResultCode::InvalidParameter;
+    ret.message = StringFormat::Fmt(
+        "InjectTextureData: expected at least %llu bytes for %ux%ux%u format %s, got %zu",
+        expectedBytes, mipW, mipH, mipD, ToStr(fmt).c_str(), data.size());
+    return ret;
+  }
+
+  for(TextureDataOverride &ov : m_TextureOverrides)
+  {
+    if(ov.resourceId == resourceId && ov.sub.mip == sub.mip && ov.sub.slice == sub.slice &&
+       ov.sub.sample == sub.sample && ov.eventId == eventId)
+    {
+      ov.data = data;
+      ret.code = ResultCode::Succeeded;
+      return ret;
+    }
+  }
+
+  TextureDataOverride ov;
+  ov.resourceId = resourceId;
+  ov.sub = sub;
+  ov.eventId = eventId;
+  ov.data = data;
+  m_TextureOverrides.push_back(std::move(ov));
+
+  ret.code = ResultCode::Succeeded;
+  return ret;
+}
+
+void D3D11Replay::ClearDataInjections()
+{
+  m_BufferOverrides.clear();
+  m_TextureOverrides.clear();
+}
+
+void D3D11Replay::ApplyBufferOverride(const BufferDataOverride &ov)
+{
+  auto it = WrappedID3D11Buffer::m_BufferList.find(ov.resourceId);
+  if(it == WrappedID3D11Buffer::m_BufferList.end() || it->second.m_Buffer == NULL)
+    return;
+
+  WrappedID3D11Buffer *buf = (WrappedID3D11Buffer *)it->second.m_Buffer;
+  D3D11_BUFFER_DESC desc = {};
+  buf->GetDesc(&desc);
+
+  ID3D11Device *realDev = m_pDevice->GetReal();
+  ID3D11DeviceContext *realCtx = m_pDevice->GetImmediateContext()->GetReal();
+
+  D3D11_BUFFER_DESC stageDesc = desc;
+  stageDesc.Usage = D3D11_USAGE_STAGING;
+  stageDesc.BindFlags = 0;
+  stageDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE;
+  stageDesc.MiscFlags = 0;
+
+  ID3D11Buffer *staging = NULL;
+  HRESULT hr = realDev->CreateBuffer(&stageDesc, NULL, &staging);
+  if(FAILED(hr) || !staging)
+  {
+    RDCERR("ApplyBufferOverride: CreateBuffer failed: %s", ToStr(hr).c_str());
+    return;
+  }
+
+  // Read existing bytes so partial-range writes (including on constant buffers) preserve surrounding data.
+  realCtx->CopyResource(staging, buf->GetReal());
+
+  D3D11_MAPPED_SUBRESOURCE mapped = {};
+  hr = realCtx->Map(staging, 0, D3D11_MAP_READ_WRITE, 0, &mapped);
+  if(SUCCEEDED(hr) && mapped.pData)
+  {
+    memcpy((byte *)mapped.pData + ov.byteOffset, ov.data.data(), ov.data.size());
+    realCtx->Unmap(staging, 0);
+    realCtx->CopyResource(buf->GetReal(), staging);
+  }
+
+  staging->Release();
+}
+
+void D3D11Replay::ApplyTextureOverride(const TextureDataOverride &ov)
+{
+  ID3D11Device *realDev = m_pDevice->GetReal();
+  ID3D11DeviceContext *realCtx = m_pDevice->GetImmediateContext()->GetReal();
+
+  if(WrappedID3D11Texture1D::m_TextureList.find(ov.resourceId) !=
+     WrappedID3D11Texture1D::m_TextureList.end())
+  {
+    WrappedID3D11Texture1D *tex =
+        (WrappedID3D11Texture1D *)WrappedID3D11Texture1D::m_TextureList[ov.resourceId].m_Texture;
+    D3D11_TEXTURE1D_DESC desc = {};
+    tex->GetDesc(&desc);
+    uint32_t mips = desc.MipLevels ? desc.MipLevels : CalcNumMips(desc.Width, 1, 1);
+    UINT subIdx = ov.sub.slice * mips + ov.sub.mip;
+    UINT rowPitch = GetRowPitch(desc.Width, desc.Format, ov.sub.mip);
+    UINT depthPitch = GetByteSize(desc.Width, 1, 1, desc.Format, ov.sub.mip);
+
+    if(desc.Usage == D3D11_USAGE_DEFAULT)
+    {
+      realCtx->UpdateSubresource(tex->GetReal(), subIdx, NULL, ov.data.data(), rowPitch,
+                                 depthPitch);
+    }
+    else
+    {
+      D3D11_TEXTURE1D_DESC sdesc = desc;
+      sdesc.Width = RDCMAX(1U, desc.Width >> ov.sub.mip);
+      sdesc.MipLevels = 1;
+      sdesc.ArraySize = 1;
+      sdesc.Usage = D3D11_USAGE_STAGING;
+      sdesc.BindFlags = 0;
+      sdesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+      sdesc.MiscFlags = 0;
+      ID3D11Texture1D *staging = NULL;
+      if(SUCCEEDED(realDev->CreateTexture1D(&sdesc, NULL, &staging)) && staging)
+      {
+        D3D11_MAPPED_SUBRESOURCE mapped = {};
+        if(SUCCEEDED(realCtx->Map(staging, 0, D3D11_MAP_WRITE, 0, &mapped)) && mapped.pData)
+        {
+          memcpy(mapped.pData, ov.data.data(), RDCMIN((size_t)rowPitch, ov.data.size()));
+          realCtx->Unmap(staging, 0);
+          realCtx->CopySubresourceRegion(tex->GetReal(), subIdx, 0, 0, 0, staging, 0, NULL);
+        }
+        staging->Release();
+      }
+    }
+  }
+  else if(WrappedID3D11Texture2D1::m_TextureList.find(ov.resourceId) !=
+          WrappedID3D11Texture2D1::m_TextureList.end())
+  {
+    WrappedID3D11Texture2D1 *tex =
+        (WrappedID3D11Texture2D1 *)WrappedID3D11Texture2D1::m_TextureList[ov.resourceId].m_Texture;
+    D3D11_TEXTURE2D_DESC desc = {};
+    tex->GetDesc(&desc);
+    uint32_t mips = desc.MipLevels ? desc.MipLevels : CalcNumMips(desc.Width, desc.Height, 1);
+    UINT subIdx = ov.sub.slice * mips + ov.sub.mip;
+    UINT mipW = RDCMAX(1U, desc.Width >> ov.sub.mip);
+    UINT mipH = RDCMAX(1U, desc.Height >> ov.sub.mip);
+    UINT rowPitch = GetRowPitch(desc.Width, desc.Format, ov.sub.mip);
+    UINT depthPitch = GetByteSize(desc.Width, desc.Height, 1, desc.Format, ov.sub.mip);
+
+    if(desc.Usage == D3D11_USAGE_DEFAULT)
+    {
+      realCtx->UpdateSubresource(tex->GetReal(), subIdx, NULL, ov.data.data(), rowPitch,
+                                 depthPitch);
+    }
+    else
+    {
+      D3D11_TEXTURE2D_DESC sdesc = desc;
+      sdesc.Width = mipW;
+      sdesc.Height = mipH;
+      sdesc.MipLevels = 1;
+      sdesc.ArraySize = 1;
+      sdesc.Usage = D3D11_USAGE_STAGING;
+      sdesc.BindFlags = 0;
+      sdesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+      sdesc.MiscFlags = 0;
+      ID3D11Texture2D *staging = NULL;
+      if(SUCCEEDED(realDev->CreateTexture2D(&sdesc, NULL, &staging)) && staging)
+      {
+        D3D11_MAPPED_SUBRESOURCE mapped = {};
+        if(SUCCEEDED(realCtx->Map(staging, 0, D3D11_MAP_WRITE, 0, &mapped)) && mapped.pData)
+        {
+          UINT numRows = IsBlockFormat(desc.Format) ? RDCMAX(1U, (mipH + 3) / 4) : mipH;
+          for(UINT y = 0; y < numRows; y++)
+          {
+            size_t srcOff = (size_t)y * rowPitch;
+            if(srcOff + rowPitch <= ov.data.size())
+              memcpy((byte *)mapped.pData + (size_t)y * mapped.RowPitch, ov.data.data() + srcOff,
+                     rowPitch);
+          }
+          realCtx->Unmap(staging, 0);
+          realCtx->CopySubresourceRegion(tex->GetReal(), subIdx, 0, 0, 0, staging, 0, NULL);
+        }
+        staging->Release();
+      }
+    }
+  }
+  else if(WrappedID3D11Texture3D1::m_TextureList.find(ov.resourceId) !=
+          WrappedID3D11Texture3D1::m_TextureList.end())
+  {
+    WrappedID3D11Texture3D1 *tex =
+        (WrappedID3D11Texture3D1 *)WrappedID3D11Texture3D1::m_TextureList[ov.resourceId].m_Texture;
+    D3D11_TEXTURE3D_DESC desc = {};
+    tex->GetDesc(&desc);
+    UINT subIdx = ov.sub.mip;
+    UINT mipW = RDCMAX(1U, desc.Width >> ov.sub.mip);
+    UINT mipH = RDCMAX(1U, desc.Height >> ov.sub.mip);
+    UINT mipD = RDCMAX(1U, desc.Depth >> ov.sub.mip);
+    UINT rowPitch = GetRowPitch(desc.Width, desc.Format, ov.sub.mip);
+    UINT slicePitch = GetByteSize(desc.Width, desc.Height, 1, desc.Format, ov.sub.mip);
+
+    if(desc.Usage == D3D11_USAGE_DEFAULT)
+    {
+      realCtx->UpdateSubresource(tex->GetReal(), subIdx, NULL, ov.data.data(), rowPitch,
+                                 slicePitch);
+    }
+    else
+    {
+      D3D11_TEXTURE3D_DESC sdesc = desc;
+      sdesc.Width = mipW;
+      sdesc.Height = mipH;
+      sdesc.Depth = mipD;
+      sdesc.MipLevels = 1;
+      sdesc.Usage = D3D11_USAGE_STAGING;
+      sdesc.BindFlags = 0;
+      sdesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+      sdesc.MiscFlags = 0;
+      ID3D11Texture3D *staging = NULL;
+      if(SUCCEEDED(realDev->CreateTexture3D(&sdesc, NULL, &staging)) && staging)
+      {
+        D3D11_MAPPED_SUBRESOURCE mapped = {};
+        if(SUCCEEDED(realCtx->Map(staging, 0, D3D11_MAP_WRITE, 0, &mapped)) && mapped.pData)
+        {
+          UINT numRows = IsBlockFormat(desc.Format) ? RDCMAX(1U, (mipH + 3) / 4) : mipH;
+          for(UINT z = 0; z < mipD; z++)
+          {
+            for(UINT y = 0; y < numRows; y++)
+            {
+              size_t srcOff = (size_t)z * slicePitch + (size_t)y * rowPitch;
+              if(srcOff + rowPitch <= ov.data.size())
+                memcpy((byte *)mapped.pData + (size_t)z * mapped.DepthPitch +
+                           (size_t)y * mapped.RowPitch,
+                       ov.data.data() + srcOff, rowPitch);
+            }
+          }
+          realCtx->Unmap(staging, 0);
+          realCtx->CopySubresourceRegion(tex->GetReal(), subIdx, 0, 0, 0, staging, 0, NULL);
+        }
+        staging->Release();
+      }
+    }
+  }
+}
+
+void D3D11Replay::ApplyDataOverridesAtEvent(uint32_t eventId)
+{
+  if(m_BufferOverrides.empty() && m_TextureOverrides.empty())
+    return;
+
+  for(const BufferDataOverride &ov : m_BufferOverrides)
+  {
+    if(ov.eventId == eventId)
+      ApplyBufferOverride(ov);
+  }
+  for(const TextureDataOverride &ov : m_TextureOverrides)
+  {
+    if(ov.eventId == eventId)
+      ApplyTextureOverride(ov);
+  }
+}
+
 void D3D11Replay::ClearReplayCache()
 {
   ClearPostVSCache();

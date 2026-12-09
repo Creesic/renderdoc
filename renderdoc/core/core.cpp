@@ -55,6 +55,49 @@ RDOC_DEBUG_CONFIG(bool, Capture_Debug_SnapshotDiagnosticLog, false,
 RDOC_CONFIG(bool, Capture_IncludeExtendedThumbnail, false,
             "Save the thumbnail unresized and losslessly encoded during capture.");
 
+RDOC_CONFIG(uint32_t, Capture_HotkeyNumFrames, 1,
+            "Number of consecutive frames to capture when pressing the capture hotkey "
+            "(default 1; set e.g. 3 for Plume-F2-style multi-frame captures).");
+
+RDOC_CONFIG(bool, Capture_HotkeyIncludeF2, false,
+            "Also trigger frame captures with F2 in addition to the configured capture keys.");
+
+RDOC_CONFIG(bool, Capture_AudibleBeep, false,
+            "Play an audible confirmation beep when a capture starts or finishes writing.");
+
+static bool ParseEnvFlag(const char *name, bool fallback)
+{
+  rdcstr val = Process::GetEnvVariable(name);
+  if(val.empty())
+    return fallback;
+  if(val == "0" || val == "false" || val == "FALSE" || val == "off" || val == "OFF")
+    return false;
+  return true;
+}
+
+static uint32_t GetEffectiveHotkeyCaptureFrames()
+{
+  uint32_t frames = Capture_HotkeyNumFrames();
+  rdcstr env = Process::GetEnvVariable("RENDERDOC_CAPTURE_HOTKEY_FRAMES");
+  if(!env.empty())
+  {
+    int parsed = atoi(env.c_str());
+    if(parsed > 0)
+      frames = (uint32_t)parsed;
+  }
+  return RDCCLAMP(frames, 1U, 100U);
+}
+
+static bool GetEffectiveHotkeyIncludeF2()
+{
+  return ParseEnvFlag("RENDERDOC_CAPTURE_F2", Capture_HotkeyIncludeF2());
+}
+
+static bool GetEffectiveAudibleBeep()
+{
+  return ParseEnvFlag("RENDERDOC_CAPTURE_BEEP", Capture_AudibleBeep());
+}
+
 RDOC_CONFIG(bool, Replay_Debug_PrintChunkTimings, false, "Print stats of chunk processing times");
 
 RDOC_CONFIG(bool, Replay_Debug_SingleThreadedCompilation, false,
@@ -1202,6 +1245,8 @@ void RenderDoc::Tick()
   bool cur_cap = false;
   for(size_t i = 0; i < m_CaptureKeys.size(); i++)
     cur_cap |= Keyboard::GetKeyState(m_CaptureKeys[i]);
+  if(GetEffectiveHotkeyIncludeF2())
+    cur_cap |= Keyboard::GetKeyState(eRENDERDOC_Key_F2);
 
   m_FrameTimer.UpdateTimers();
 
@@ -1211,7 +1256,10 @@ void RenderDoc::Tick()
   }
   if(!m_PrevCap && cur_cap)
   {
-    TriggerCapture(1);
+    uint32_t numFrames = GetEffectiveHotkeyCaptureFrames();
+    TriggerCapture(numFrames);
+    if(GetEffectiveAudibleBeep())
+      Process::PlayNotificationBeep();
   }
 
   m_PrevFocus = cur_focus;
@@ -1399,6 +1447,8 @@ rdcstr RenderDoc::GetOverlayText(RDCDriver driver, DeviceOwnedWindow devWnd, uin
     if(activeWindow)
     {
       rdcarray<RENDERDOC_InputButton> keys = GetCaptureKeys();
+      if(GetEffectiveHotkeyIncludeF2() && !keys.contains(eRENDERDOC_Key_F2))
+        keys.push_back(eRENDERDOC_Key_F2);
 
       if(Keyboard::PlatformHasKeyInput())
       {
@@ -1411,7 +1461,13 @@ rdcstr RenderDoc::GetOverlayText(RDCDriver driver, DeviceOwnedWindow devWnd, uin
         }
 
         if(!keys.empty())
-          overlayText += " to capture.";
+        {
+          uint32_t numFrames = GetEffectiveHotkeyCaptureFrames();
+          if(numFrames > 1)
+            overlayText += StringFormat::Fmt(" to capture (%u frames).", numFrames);
+          else
+            overlayText += " to capture.";
+        }
       }
       else
       {
@@ -2236,6 +2292,9 @@ void RenderDoc::FinishCaptureWriting(RDCFile *rdc, uint32_t frameNumber)
     }
 
     delete rdc;
+
+    if(m_Cap == 0 && GetEffectiveAudibleBeep())
+      Process::PlayNotificationBeep();
   }
   else
   {

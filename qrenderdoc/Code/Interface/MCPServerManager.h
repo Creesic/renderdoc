@@ -45,6 +45,13 @@ public:
   /*! Path to python shipped next to RenderDoc (\c python/python.exe or \c python/bin/python3), or empty. */
   static QString bundledPythonExecutablePath();
 
+  /*! Launch \c python -m renderdoc_mcp.f2_export asynchronously for \a capturePath into \a outDir.
+   *  Returns a started \c QProcess owned by \a parent (auto-deleted on finish if \a parent is null),
+   *  or \c NULL on error with details in \a errorDetail. */
+  static QProcess *startF2Export(ICaptureContext &ctx, const QString &capturePath,
+                                 const QString &outDir, bool includeLayers,
+                                 QString *errorDetail = NULL, QObject *parent = NULL);
+
   QString statusSummary() const { return m_StatusSummary; }
   QString statusToolTip() const { return m_StatusTooltip; }
 

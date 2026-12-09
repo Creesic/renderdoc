@@ -1377,6 +1377,9 @@ RDResult WrappedID3D11DeviceContext::ReplayLog(CaptureState readType, uint32_t s
 
     m_ChunkMetadata = ser.ChunkMetadata();
 
+    if(IsActiveReplaying(m_State) && !partial && m_pDevice->GetReplay())
+      m_pDevice->GetReplay()->ApplyDataOverridesAtEvent(m_CurEventID);
+
     bool success = ProcessChunk(ser, chunktype);
 
     ser.EndChunk();

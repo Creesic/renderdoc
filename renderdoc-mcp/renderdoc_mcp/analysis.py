@@ -48,6 +48,51 @@ def _as_floats_r10g10b10a2(px: bytes, normalize: bool) -> tuple[float, float, fl
     return float(r), float(g), float(b), float(a)
 
 
+def _simple_pixel_decoder(fmt: Any, *, packed_r10g10b10a2: bool = False) -> Any:
+    rd = get_renderdoc()
+    comp_type = fmt.compType
+    comp_type_name = enum_name(comp_type)
+    normalize_r10 = comp_type_name == "UNorm"
+    byte_width = int(fmt.compByteWidth)
+    comp_count = int(fmt.compCount)
+
+    def decode(px: bytes) -> tuple[float, float, float, float]:
+        if packed_r10g10b10a2:
+            return _as_floats_r10g10b10a2(px, normalize_r10)
+        vals = []
+        off = 0
+        for _ in range(comp_count):
+            chunk = px[off : off + byte_width]
+            off += byte_width
+            if comp_type == rd.CompType.Float or comp_type_name == "Float":
+                code = {2: "<e", 4: "<f", 8: "<d"}.get(byte_width)
+                vals.append(float(struct.unpack_from(code, chunk, 0)[0]) if code else float("nan"))
+            elif comp_type_name == "Depth":
+                if byte_width == 4:
+                    vals.append(float(struct.unpack_from("<f", chunk, 0)[0]))
+                elif byte_width in (2, 3):
+                    vals.append(int.from_bytes(chunk, "little") / float((1 << (8 * byte_width)) - 1))
+                else:
+                    vals.append(float("nan"))
+            elif comp_type in (rd.CompType.UInt, rd.CompType.UNorm):
+                value = int.from_bytes(chunk, "little")
+                vals.append(value / float((1 << (8 * byte_width)) - 1) if comp_type == rd.CompType.UNorm else float(value))
+            elif comp_type in (rd.CompType.SInt, rd.CompType.SNorm):
+                value = int.from_bytes(chunk, "little", signed=True)
+                if comp_type == rd.CompType.SNorm:
+                    minimum = -(1 << (8 * byte_width - 1))
+                    vals.append(-1.0 if value == minimum else value / float(-minimum - 1))
+                else:
+                    vals.append(float(value))
+            else:
+                vals.append(float("nan"))
+        while len(vals) < 4:
+            vals.append(0.0)
+        return vals[0], vals[1], vals[2], vals[3]
+
+    return decode
+
+
 def _format_type_name(fmt: Any) -> str:
     return enum_name(fmt.type) if fmt is not None else ""
 
@@ -240,8 +285,61 @@ def _analyze_bc3_texture(tex: Any, raw: bytes, *, max_pixels: int) -> dict[str, 
     )
 
 
+def decode_texture_pixels(
+    tex: Any,
+    raw: bytes,
+    *,
+    width: int | None = None,
+    height: int | None = None,
+    max_pixels: int = 4_194_304,
+) -> tuple[int, int, list[tuple[float, float, float, float]]]:
+    """Decode one fetched subresource into row-major float RGBA pixels.
+
+    This deliberately supports the same small format set as ``analyze_texture_bytes``. Complex
+    packed formats remain a clear error instead of silently comparing encoded bytes.
+    """
+    fmt = tex.format
+    w = max(1, int(tex.width) if width is None else int(width))
+    h = max(1, int(tex.height) if height is None else int(height))
+    if w * h > max(1, int(max_pixels)):
+        raise ValueError("texture has {} pixels; limit is {}".format(w * h, max_pixels))
+
+    if _is_bc3_format(fmt):
+        blocks_x = (w + 3) // 4
+        blocks_y = (h + 3) // 4
+        expected = blocks_x * blocks_y * 16
+        if len(raw) < expected:
+            raise ValueError("truncated BC3 data: {} bytes, expected {}".format(len(raw), expected))
+        pixels = [(0.0, 0.0, 0.0, 0.0)] * (w * h)
+        for by in range(blocks_y):
+            for bx in range(blocks_x):
+                offset = (by * blocks_x + bx) * 16
+                block = _decode_bc3_block(raw[offset : offset + 16])
+                for py in range(4):
+                    y = by * 4 + py
+                    if y >= h:
+                        continue
+                    for px in range(4):
+                        x = bx * 4 + px
+                        if x < w:
+                            pixels[y * w + x] = block[py * 4 + px]
+        return w, h, pixels
+
+    stride = _pixel_stride(fmt)
+    packed_r10 = False
+    if stride is None and "R10G10B10A2" in _format_type_name(fmt):
+        stride = 4
+        packed_r10 = True
+    if stride is None:
+        raise ValueError("unsupported complex or packed format: {}".format(_format_type_name(fmt)))
+    expected = w * h * stride
+    if len(raw) < expected:
+        raise ValueError("truncated texture data: {} bytes, expected {}".format(len(raw), expected))
+    decode = _simple_pixel_decoder(fmt, packed_r10g10b10a2=packed_r10)
+    return w, h, [decode(raw[i : i + stride]) for i in range(0, expected, stride)]
+
+
 def analyze_texture_bytes(tex: Any, raw: bytes, *, max_pixels: int = 4_194_304) -> dict[str, Any]:
-    rd = get_renderdoc()
     fmt = tex.format
     w = max(1, int(tex.width))
     h = max(1, int(tex.height))
@@ -265,8 +363,6 @@ def analyze_texture_bytes(tex: Any, raw: bytes, *, max_pixels: int = 4_194_304) 
             "format": enum_name(fmt.type) if fmt else None,
         }
 
-    comp_type = fmt.compType
-    normalize_r10 = enum_name(comp_type) == "UNorm"
     bpp = stride
     row_pitch = w * bpp
     expected = row_pitch * h
@@ -284,60 +380,7 @@ def analyze_texture_bytes(tex: Any, raw: bytes, *, max_pixels: int = 4_194_304) 
     nan_ct = 0
     black_ct = 0
 
-    def as_floats(px: bytes) -> tuple[float, float, float, float]:
-        if packed_r10g10b10a2:
-            return _as_floats_r10g10b10a2(px, normalize_r10)
-        ct = comp_type
-        bw = int(fmt.compByteWidth)
-        cc = int(fmt.compCount)
-        vals = []
-        off = 0
-        for _ in range(cc):
-            chunk = px[off : off + bw]
-            off += bw
-            if ct == rd.CompType.Float:
-                if bw == 4:
-                    vals.append(float(struct.unpack_from("<f", chunk, 0)[0]))
-                elif bw == 2:
-                    vals.append(float(struct.unpack_from("<e", chunk, 0)[0]))
-                elif bw == 8:
-                    vals.append(float(struct.unpack_from("<d", chunk, 0)[0]))
-                else:
-                    vals.append(float("nan"))
-            elif ct in (rd.CompType.UInt, rd.CompType.UNorm):
-                if bw == 1:
-                    v = struct.unpack_from("<B", chunk, 0)[0]
-                elif bw == 2:
-                    v = struct.unpack_from("<H", chunk, 0)[0]
-                elif bw == 4:
-                    v = struct.unpack_from("<I", chunk, 0)[0]
-                else:
-                    v = 0
-                if ct == rd.CompType.UNorm:
-                    denom = float((2 ** (bw * 8)) - 1)
-                    vals.append(float(v) / denom if denom else 0.0)
-                else:
-                    vals.append(float(v))
-            elif ct in (rd.CompType.SInt, rd.CompType.SNorm):
-                if bw == 1:
-                    v = struct.unpack_from("<b", chunk, 0)[0]
-                elif bw == 2:
-                    v = struct.unpack_from("<h", chunk, 0)[0]
-                elif bw == 4:
-                    v = struct.unpack_from("<i", chunk, 0)[0]
-                else:
-                    v = 0
-                if ct == rd.CompType.SNorm:
-                    max_neg = -float(2 ** (bw * 8)) / 2
-                    divisor = float(-(max_neg - 1))
-                    vals.append(float(v) / divisor if v != max_neg else float(v))
-                else:
-                    vals.append(float(v))
-            else:
-                vals.append(float("nan"))
-        while len(vals) < 4:
-            vals.append(0.0)
-        return vals[0], vals[1], vals[2], vals[3]
+    as_floats = _simple_pixel_decoder(fmt, packed_r10g10b10a2=packed_r10g10b10a2)
 
     for y in range(0, h, step):
         row_off = y * row_pitch

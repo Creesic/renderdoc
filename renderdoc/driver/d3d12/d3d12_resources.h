@@ -913,7 +913,7 @@ public:
 
     virtual ~ShaderEntry()
     {
-      m_Shaders.erase(m_Key);
+      m_Shaders.erase(std::make_pair(m_pDevice->GetResourceID(), m_Key));
       m_Bytecode.clear();
       SAFE_DELETE(m_DXBCFile);
       SAFE_DELETE(m_Details);
@@ -925,7 +925,7 @@ public:
     static ShaderEntry *AddShader(ResourceId id, const D3D12_SHADER_BYTECODE &byteCode,
                                   WrappedID3D12Device *device)
     {
-      DXBCKey key(byteCode);
+      auto key = std::make_pair(device->GetResourceID(), DXBCKey(byteCode));
       ShaderEntry *shader = m_Shaders[key];
 
       if(shader == NULL)
@@ -942,22 +942,25 @@ public:
       shader->Release();
     }
 
-    static bool IsShader(ResourceId id)
+    static bool IsShader(ResourceId id, WrappedID3D12Device *device)
     {
       for(auto it = m_Shaders.begin(); it != m_Shaders.end(); ++it)
-        if(it->second->GetResourceID() == id)
+        if(it->second->m_pDevice == device && it->second->GetResourceID() == id)
           return true;
 
       return false;
     }
 
-    static void ReloadShaderDebugInformation();
+    static void ReloadShaderDebugInformation(WrappedID3D12Device *device);
 
-    static void GetReflections(rdcarray<const ShaderReflection *> &refls)
+    static void GetReflections(rdcarray<const ShaderReflection *> &refls,
+                               WrappedID3D12Device *device)
     {
       refls.clear();
       for(auto it = m_Shaders.begin(); it != m_Shaders.end(); ++it)
       {
+        if(it->second->m_pDevice != device)
+          continue;
         refls.push_back(it->second->m_Details);
         it->second->m_Details = NULL;
       }
@@ -1029,7 +1032,9 @@ public:
     DXBC::DXBCContainer *m_DXBCFile;
     ShaderReflection *m_Details;
 
-    static std::map<DXBCKey, ShaderEntry *> m_Shaders;
+    // Shader entries own device resources, so identical bytecode on different devices must
+    // not share an entry or outlive the device that registered it.
+    static std::map<std::pair<ResourceId, DXBCKey>, ShaderEntry *> m_Shaders;
   };
 
   enum

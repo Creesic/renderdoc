@@ -125,13 +125,21 @@ http://127.0.0.1:8765/mcp
 | `diff_draw_sequences` | Align and diff compact draw-state rows between captures |
 | `find_corresponding_draws` | Rank the most likely corresponding draw(s) in another capture by content-fingerprint similarity |
 | `diff_texture_stats` | Compare `analyze_texture`-style stats good vs bad |
+| `diff_textures` | Pixel-wise texture diff with channel deltas, mismatch bounds, PNG heatmap, and likely translation/flip/scale |
 | `decode_mesh_inputs` | Vertex layout + indexbuffer summary + vertex previews |
 | `decode_post_vs_outputs` | Decode a draw's post-VS/GS output into typed semantics (POSITION, COLORn, texcoords) for selected vertices |
 | `get_shader` | Shader IDs + optional disassembly/reflection |
 | `get_shader_reflection` | Constant buffers / binding names summary |
-| `debug_pixel` / `debug_vertex` | Shader trace summaries with inputs, resource accesses, constants, and outputs |
+| `debug_pixel` / `debug_vertex` | Shader trace summaries with inputs, constants, outputs, and per-sample coordinates/LOD/resource/sampler/result when exposed by the trace |
 | `diff_shader_invocations` | Compare two vertex/pixel traces and report the first divergent instruction/result |
 | `analyze_draw_visibility` | `SamplesPassed` counter when available + viewport/scissor heuristics |
+| `apply_resource_override` | Temporarily substitute a compatible captured texture/buffer/sampler and rerender |
+| `apply_shader_override` | Compile and temporarily substitute a target shader, then rerender |
+| `list_replay_overrides` / `clear_replay_overrides` | Inspect or revert session-only substitutions |
+| `export_f2_bundle` | Export Plume-F2-style diagnostic bundle (`f2_capture.log`, deduplicated shaders & textures, optional per-pass layers) |
+| `export_pass_layers` | Dump per-pass render-target layers (`capture.json` + deduplicated `sNNN.raw` + PNGs) in XboxHWRE `frame-capture` v0 format |
+| `inject_buffer_data` / `inject_texture_data` / `clear_data_injections` | Inject arbitrary raw bytes (or unpacked/de-swizzled guest surfaces) into buffers/textures during replay (D3D12, Vulkan, D3D11) |
+| `inject_pass_from_list` | Apply an `xboxhwre-inject 0` file to a render-target pass, re-replay, and optionally export layers |
 
 ## Smoke check
 
@@ -157,6 +165,16 @@ python scripts/smoke_import.py
 - **`diff_shader_invocations`** aligns matching disassembly text when available, otherwise it falls
   back to execution position. Cross-API shaders compiled to substantially different instruction
   streams may therefore need manual interpretation even though input/constant/output diffs remain useful.
+- Per-sample coordinates, explicit LOD/bias/gradients, and returned values are reconstructed from
+  DXBC-style disassembly plus shader-debug register changes. Backends whose disassembly does not
+  name those operands still return the sample step, resolved descriptors where possible, and
+  explicit `null` values instead of guessed lookup data. Implicit derivatives and the final
+  hardware-selected mip are not exposed by RenderDoc's public `ShaderDebugState` API.
+- Replay overrides are in-memory and capture-session scoped. Resource replacement is global for
+  that captured resource and requires a compatible replacement already present in the capture;
+  explicit sampler objects can be swapped the same way. RenderDoc has no cross-API public replay
+  API for manufacturing a patched constant buffer or sampler, so a literal constant/sampler-state
+  hypothesis must currently be encoded in an `apply_shader_override` replacement shader.
 - Replay APIs must run serialized; the server uses a lock around all tools.
 - **`trace_pixel_provenance`** stops a Copy/Resolve hop with
   `stopped_reason: "partial_rect_copy_unsupported"` when source and destination dimensions differ

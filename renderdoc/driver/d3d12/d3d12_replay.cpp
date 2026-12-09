@@ -167,7 +167,7 @@ IReplayDriver *D3D12Replay::MakeDummyDriver()
 {
   // gather up the shaders we've allocated to pass to the dummy driver
   rdcarray<const ShaderReflection *> shaders;
-  WrappedID3D12Shader::GetReflections(shaders);
+  WrappedID3D12Shader::GetReflections(shaders, m_pDevice);
 
   IReplayDriver *dummy = new DummyDriver(this, shaders, m_pDevice->DetachStructuredFile());
 
@@ -349,6 +349,41 @@ void D3D12Replay::ReplayLog(uint32_t endEventID, ReplayLogType replayType)
       return;
   }
 
+  if(replayType == eReplay_WithoutDraw &&
+     (!m_BufferOverrides.empty() || !m_TextureOverrides.empty()))
+  {
+    rdcarray<uint32_t> passEvents = GetPassEvents(endEventID);
+    rdcarray<uint32_t> injectEvents;
+    auto collect = [&](uint32_t eid) {
+      if(eid > 0 && eid < endEventID && passEvents.contains(eid) && !injectEvents.contains(eid))
+        injectEvents.push_back(eid);
+    };
+    for(const BufferDataOverride &ov : m_BufferOverrides)
+      collect(ov.eventId);
+    for(const TextureDataOverride &ov : m_TextureOverrides)
+      collect(ov.eventId);
+
+    if(!injectEvents.empty())
+    {
+      std::sort(injectEvents.begin(), injectEvents.end());
+
+      m_pDevice->ReplayLog(0, injectEvents[0], eReplay_WithoutDraw);
+      m_pDevice->ReplayWorkWaitForIdle();
+      ApplyDataOverridesAtEvent(injectEvents[0]);
+
+      for(size_t i = 1; i < injectEvents.size(); i++)
+      {
+        m_pDevice->ReplayLog(injectEvents[i - 1], injectEvents[i], eReplay_WithoutDraw);
+        m_pDevice->ReplayWorkWaitForIdle();
+        ApplyDataOverridesAtEvent(injectEvents[i]);
+      }
+
+      m_pDevice->ReplayLog(injectEvents.back(), endEventID, eReplay_WithoutDraw);
+      m_pDevice->ReplayWorkWaitForIdle();
+      return;
+    }
+  }
+
   m_pDevice->ReplayLog(0, endEventID, replayType);
 
   if(replayType == eReplay_WithoutDraw)
@@ -524,7 +559,7 @@ TextureDescription D3D12Replay::GetTexture(ResourceId id)
 
 rdcarray<ShaderEntryPoint> D3D12Replay::GetShaderEntryPoints(ResourceId shader)
 {
-  if(!WrappedID3D12Shader::IsShader(shader))
+  if(!WrappedID3D12Shader::IsShader(shader, m_pDevice))
     return {};
 
   ID3D12DeviceChild *res = m_pDevice->GetResourceManager()->GetResource(shader);
@@ -3590,7 +3625,7 @@ void D3D12Replay::BuildTargetShader(ShaderEncoding sourceEncoding, const bytebuf
 
 void D3D12Replay::ReplaceResource(ResourceId from, ResourceId to)
 {
-  if(WrappedID3D12Shader::IsShader(from))
+  if(WrappedID3D12Shader::IsShader(from, m_pDevice))
   {
     WrappedID3D12Shader *fromsh =
         (WrappedID3D12Shader *)m_pDevice->GetResourceManager()->GetResource(from);
@@ -3629,6 +3664,361 @@ void D3D12Replay::RemoveReplacement(ResourceId id)
   }
 }
 
+RDResult D3D12Replay::InjectBufferData(ResourceId resourceId, uint64_t byteOffset,
+                                            const bytebuf &data, uint32_t eventId)
+{
+  RDResult ret;
+  if(data.empty())
+  {
+    ret.code = ResultCode::InvalidParameter;
+    ret.message = "InjectBufferData: data must be non-empty";
+    return ret;
+  }
+
+  auto it = m_pDevice->GetResourceList().find(resourceId);
+  if(it == m_pDevice->GetResourceList().end() || it->second == NULL)
+  {
+    ret.code = ResultCode::InvalidParameter;
+    ret.message =
+        StringFormat::Fmt("InjectBufferData: unknown resource %s", ToStr(resourceId).c_str());
+    return ret;
+  }
+
+  D3D12_RESOURCE_DESC desc = it->second->GetDesc();
+  if(desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+  {
+    ret.code = ResultCode::InvalidParameter;
+    ret.message = StringFormat::Fmt("InjectBufferData: resource %s is not a buffer",
+                                         ToStr(resourceId).c_str());
+    return ret;
+  }
+
+  if(byteOffset > desc.Width || data.size() > desc.Width - byteOffset)
+  {
+    ret.code = ResultCode::InvalidParameter;
+    ret.message = StringFormat::Fmt(
+        "InjectBufferData: write [%llu, %llu) exceeds buffer width %llu", byteOffset,
+        byteOffset + data.size(), desc.Width);
+    return ret;
+  }
+
+  for(BufferDataOverride &ov : m_BufferOverrides)
+  {
+    if(ov.resourceId == resourceId && ov.byteOffset == byteOffset && ov.eventId == eventId)
+    {
+      ov.data = data;
+      ret.code = ResultCode::Succeeded;
+      return ret;
+    }
+  }
+
+  BufferDataOverride ov;
+  ov.resourceId = resourceId;
+  ov.byteOffset = byteOffset;
+  ov.eventId = eventId;
+  ov.data = data;
+  m_BufferOverrides.push_back(std::move(ov));
+
+  ret.code = ResultCode::Succeeded;
+  return ret;
+}
+
+RDResult D3D12Replay::InjectTextureData(ResourceId resourceId, const Subresource &sub,
+                                             const bytebuf &data, uint32_t eventId)
+{
+  RDResult ret;
+  if(data.empty())
+  {
+    ret.code = ResultCode::InvalidParameter;
+    ret.message = "InjectTextureData: data must be non-empty";
+    return ret;
+  }
+
+  auto it = m_pDevice->GetResourceList().find(resourceId);
+  if(it == m_pDevice->GetResourceList().end() || it->second == NULL)
+  {
+    ret.code = ResultCode::InvalidParameter;
+    ret.message =
+        StringFormat::Fmt("InjectTextureData: unknown resource %s", ToStr(resourceId).c_str());
+    return ret;
+  }
+
+  D3D12_RESOURCE_DESC desc = it->second->GetDesc();
+  if(desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+  {
+    ret.code = ResultCode::InvalidParameter;
+    ret.message = StringFormat::Fmt("InjectTextureData: resource %s is a buffer",
+                                         ToStr(resourceId).c_str());
+    return ret;
+  }
+
+  if(desc.SampleDesc.Count > 1)
+  {
+    ret.code = ResultCode::APIUnsupported;
+    ret.message = "InjectTextureData: multisampled textures are not supported";
+    return ret;
+  }
+
+  uint32_t arraySize =
+      desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1U : (uint32_t)desc.DepthOrArraySize;
+  if(sub.mip >= desc.MipLevels || sub.slice >= arraySize)
+  {
+    ret.code = ResultCode::InvalidParameter;
+    ret.message = StringFormat::Fmt(
+        "InjectTextureData: subresource (mip=%u, slice=%u) out of range (mips=%u, slices=%u)",
+        sub.mip, sub.slice, desc.MipLevels, arraySize);
+    return ret;
+  }
+
+  uint32_t mipW = RDCMAX(1U, (uint32_t)desc.Width >> sub.mip);
+  uint32_t mipH = RDCMAX(1U, desc.Height >> sub.mip);
+  uint32_t mipD = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
+                      ? RDCMAX(1U, (uint32_t)desc.DepthOrArraySize >> sub.mip)
+                      : 1U;
+  uint64_t expectedBytes = GetByteSize(mipW, mipH, mipD, desc.Format, 0);
+  if(data.size() < expectedBytes)
+  {
+    ret.code = ResultCode::InvalidParameter;
+    ret.message = StringFormat::Fmt(
+        "InjectTextureData: expected at least %llu bytes for %ux%ux%u format %s, got %zu",
+        expectedBytes, mipW, mipH, mipD, ToStr(desc.Format).c_str(), data.size());
+    return ret;
+  }
+
+  for(TextureDataOverride &ov : m_TextureOverrides)
+  {
+    if(ov.resourceId == resourceId && ov.sub.mip == sub.mip && ov.sub.slice == sub.slice &&
+       ov.sub.sample == sub.sample && ov.eventId == eventId)
+    {
+      ov.data = data;
+      ret.code = ResultCode::Succeeded;
+      return ret;
+    }
+  }
+
+  TextureDataOverride ov;
+  ov.resourceId = resourceId;
+  ov.sub = sub;
+  ov.eventId = eventId;
+  ov.data = data;
+  m_TextureOverrides.push_back(std::move(ov));
+
+  ret.code = ResultCode::Succeeded;
+  return ret;
+}
+
+void D3D12Replay::ClearDataInjections()
+{
+  m_BufferOverrides.clear();
+  m_TextureOverrides.clear();
+}
+
+void D3D12Replay::ApplyBufferOverride(const BufferDataOverride &ov)
+{
+  auto it = m_pDevice->GetResourceList().find(ov.resourceId);
+  if(it == m_pDevice->GetResourceList().end() || it->second == NULL)
+    return;
+
+  ID3D12Resource *wrappedDst = it->second;
+  ID3D12Resource *unwrappedDst = Unwrap(wrappedDst);
+  D3D12_HEAP_PROPERTIES heapProps = {};
+  unwrappedDst->GetHeapProperties(&heapProps, NULL);
+
+  const bool isCPUCopyHeap =
+      heapProps.Type == D3D12_HEAP_TYPE_CUSTOM &&
+      (heapProps.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK ||
+       heapProps.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE) &&
+      heapProps.MemoryPoolPreference == D3D12_MEMORY_POOL_L0;
+
+  if(heapProps.Type == D3D12_HEAP_TYPE_UPLOAD || isCPUCopyHeap)
+  {
+    byte *mapped = NULL;
+    D3D12_RANGE readRange = {0, 0};
+    HRESULT hr = unwrappedDst->Map(0, &readRange, (void **)&mapped);
+    CHECK_HR(m_pDevice, hr);
+    if(SUCCEEDED(hr) && mapped)
+    {
+      memcpy(mapped + ov.byteOffset, ov.data.data(), ov.data.size());
+      D3D12_RANGE writeRange = {(SIZE_T)ov.byteOffset, (SIZE_T)(ov.byteOffset + ov.data.size())};
+      unwrappedDst->Unmap(0, &writeRange);
+    }
+    return;
+  }
+
+  D3D12_HEAP_PROPERTIES uploadHeap = {};
+  uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
+  uploadHeap.CreationNodeMask = 1;
+  uploadHeap.VisibleNodeMask = 1;
+
+  D3D12_RESOURCE_DESC uploadDesc = {};
+  uploadDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  uploadDesc.Width = AlignUp<UINT64>(ov.data.size(), 256);
+  uploadDesc.Height = 1;
+  uploadDesc.DepthOrArraySize = 1;
+  uploadDesc.MipLevels = 1;
+  uploadDesc.Format = DXGI_FORMAT_UNKNOWN;
+  uploadDesc.SampleDesc.Count = 1;
+  uploadDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+  ID3D12Resource *uploadBuf = NULL;
+  HRESULT hr = m_pDevice->GetReal()->CreateCommittedResource(
+      &uploadHeap, D3D12_HEAP_FLAG_NONE, &uploadDesc, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
+      __uuidof(ID3D12Resource), (void **)&uploadBuf);
+  CHECK_HR(m_pDevice, hr);
+  if(FAILED(hr) || !uploadBuf)
+    return;
+
+  byte *mapped = NULL;
+  D3D12_RANGE readRange = {0, 0};
+  hr = uploadBuf->Map(0, &readRange, (void **)&mapped);
+  CHECK_HR(m_pDevice, hr);
+  if(SUCCEEDED(hr) && mapped)
+  {
+    memcpy(mapped, ov.data.data(), ov.data.size());
+    uploadBuf->Unmap(0, NULL);
+  }
+
+  ID3D12GraphicsCommandListX *list = m_pDevice->GetNewList();
+  if(list)
+  {
+    BarrierSet barriers;
+    barriers.Configure(wrappedDst, m_pDevice->GetSubresourceStates(ov.resourceId),
+                       BarrierSet::CopyDestAccess);
+    barriers.Apply(list);
+
+    list->CopyBufferRegion(unwrappedDst, ov.byteOffset, uploadBuf, 0, ov.data.size());
+
+    barriers.Unapply(list);
+    CHECK_HR(m_pDevice, list->Close());
+    m_pDevice->ExecuteLists();
+    m_pDevice->FlushLists(true);
+    m_pDevice->DeviceWaitForIdle();
+  }
+
+  uploadBuf->Release();
+}
+
+void D3D12Replay::ApplyTextureOverride(const TextureDataOverride &ov)
+{
+  auto it = m_pDevice->GetResourceList().find(ov.resourceId);
+  if(it == m_pDevice->GetResourceList().end() || it->second == NULL)
+    return;
+
+  ID3D12Resource *wrappedDst = it->second;
+  ID3D12Resource *unwrappedDst = Unwrap(wrappedDst);
+  D3D12_RESOURCE_DESC desc = unwrappedDst->GetDesc();
+  if(desc.Flags & D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT)
+    desc.Alignment = 0;
+  if(IsBlockFormat(desc.Format) && (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+    desc.Flags &= ~D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+  UINT subIdx = ov.sub.mip + ov.sub.slice * desc.MipLevels;
+  D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint = {};
+  UINT numRows = 0;
+  UINT64 rowSizeInBytes = 0;
+  UINT64 totalBytes = 0;
+  m_pDevice->GetCopyableFootprints(&desc, subIdx, 1, 0, &footprint, &numRows, &rowSizeInBytes,
+                                   &totalBytes);
+  if(totalBytes == 0 || totalBytes == ~0ULL)
+  {
+    RDCERR("ApplyTextureOverride: GetCopyableFootprints failed for %s",
+           ToStr(ov.resourceId).c_str());
+    return;
+  }
+
+  D3D12_HEAP_PROPERTIES uploadHeap = {};
+  uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
+  uploadHeap.CreationNodeMask = 1;
+  uploadHeap.VisibleNodeMask = 1;
+
+  D3D12_RESOURCE_DESC uploadDesc = {};
+  uploadDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  uploadDesc.Width = AlignUp<UINT64>(totalBytes, 256);
+  uploadDesc.Height = 1;
+  uploadDesc.DepthOrArraySize = 1;
+  uploadDesc.MipLevels = 1;
+  uploadDesc.Format = DXGI_FORMAT_UNKNOWN;
+  uploadDesc.SampleDesc.Count = 1;
+  uploadDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+  ID3D12Resource *uploadBuf = NULL;
+  HRESULT hr = m_pDevice->GetReal()->CreateCommittedResource(
+      &uploadHeap, D3D12_HEAP_FLAG_NONE, &uploadDesc, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
+      __uuidof(ID3D12Resource), (void **)&uploadBuf);
+  CHECK_HR(m_pDevice, hr);
+  if(FAILED(hr) || !uploadBuf)
+    return;
+
+  byte *mapped = NULL;
+  D3D12_RANGE readRange = {0, 0};
+  hr = uploadBuf->Map(0, &readRange, (void **)&mapped);
+  CHECK_HR(m_pDevice, hr);
+  if(SUCCEEDED(hr) && mapped)
+  {
+    const UINT depth = RDCMAX(1U, footprint.Footprint.Depth);
+    const UINT64 dstRowPitch = footprint.Footprint.RowPitch;
+    const UINT64 dstSlicePitch = dstRowPitch * numRows;
+    const UINT64 srcSlicePitch = rowSizeInBytes * numRows;
+    for(UINT z = 0; z < depth; z++)
+    {
+      for(UINT y = 0; y < numRows; y++)
+      {
+        const UINT64 srcOff = z * srcSlicePitch + y * rowSizeInBytes;
+        const UINT64 dstOff = footprint.Offset + z * dstSlicePitch + y * dstRowPitch;
+        if(srcOff + rowSizeInBytes <= ov.data.size() && dstOff + rowSizeInBytes <= totalBytes)
+          memcpy(mapped + dstOff, ov.data.data() + srcOff, (size_t)rowSizeInBytes);
+      }
+    }
+    uploadBuf->Unmap(0, NULL);
+  }
+
+  ID3D12GraphicsCommandListX *list = m_pDevice->GetNewList();
+  if(list)
+  {
+    BarrierSet barriers;
+    barriers.Configure(wrappedDst, m_pDevice->GetSubresourceStates(ov.resourceId),
+                       BarrierSet::CopyDestAccess);
+    barriers.Apply(list);
+
+    D3D12_TEXTURE_COPY_LOCATION dstLoc = {};
+    dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    dstLoc.pResource = unwrappedDst;
+    dstLoc.SubresourceIndex = subIdx;
+
+    D3D12_TEXTURE_COPY_LOCATION srcLoc = {};
+    srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    srcLoc.pResource = uploadBuf;
+    srcLoc.PlacedFootprint = footprint;
+
+    list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, NULL);
+
+    barriers.Unapply(list);
+    CHECK_HR(m_pDevice, list->Close());
+    m_pDevice->ExecuteLists();
+    m_pDevice->FlushLists(true);
+    m_pDevice->DeviceWaitForIdle();
+  }
+
+  uploadBuf->Release();
+}
+
+void D3D12Replay::ApplyDataOverridesAtEvent(uint32_t eventId)
+{
+  if(m_BufferOverrides.empty() && m_TextureOverrides.empty())
+    return;
+
+  for(const BufferDataOverride &ov : m_BufferOverrides)
+  {
+    if(ov.eventId == eventId)
+      ApplyBufferOverride(ov);
+  }
+  for(const TextureDataOverride &ov : m_TextureOverrides)
+  {
+    if(ov.eventId == eventId)
+      ApplyTextureOverride(ov);
+  }
+}
+
 void D3D12Replay::ClearReplayCache()
 {
   ClearPostVSCache();
@@ -3638,7 +4028,7 @@ void D3D12Replay::ClearReplayCache()
 void D3D12Replay::ReloadShaderDebugInformation()
 {
   DXBC::ResetSearchDirsCache();
-  WrappedID3D12Shader::ReloadShaderDebugInformation();
+  WrappedID3D12Shader::ReloadShaderDebugInformation(m_pDevice);
   ClearReplayCache();
 }
 

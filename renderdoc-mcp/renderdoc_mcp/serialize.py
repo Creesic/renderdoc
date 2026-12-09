@@ -66,6 +66,12 @@ def serialize_used_descriptor(d: Any, controller: Any) -> dict[str, Any]:
         tid = getattr(desc, "texelBufferStructureSize", None)
         if tid is not None:
             out["texel_buffer_structure_size"] = int(tid)
+        out["first_mip"] = int(getattr(desc, "firstMip", 0) or 0)
+        out["num_mips"] = int(getattr(desc, "numMips", 1) or 1)
+        out["min_lod_clamp"] = float(getattr(desc, "minLODClamp", 0) or 0)
+    sampler = getattr(d, "sampler", None)
+    if sampler is not None and enum_name(getattr(sampler, "type", None)) not in ("", "Unknown"):
+        out["sampler"] = serialize_sampler_descriptor(controller, sampler)
     return out
 
 
@@ -672,6 +678,14 @@ def serialize_sampler_descriptor(controller: Any, d: Any) -> dict[str, Any]:
     out["address_v"] = enum_name(getattr(d, "addressV", None))
     out["address_w"] = enum_name(getattr(d, "addressW", None))
     out["compare_function"] = enum_name(getattr(d, "compareFunction", None))
+    filt = getattr(d, "filter", None)
+    if filt is not None:
+        out["filter"] = {
+            "minify": enum_name(getattr(filt, "minify", None)),
+            "magnify": enum_name(getattr(filt, "magnify", None)),
+            "mip": enum_name(getattr(filt, "mip", None)),
+            "function": enum_name(getattr(filt, "filter", None)),
+        }
     out["max_anisotropy"] = float(getattr(d, "maxAnisotropy", 0) or 0)
     out["min_lod"] = float(getattr(d, "minLOD", 0) or 0)
     out["max_lod"] = float(getattr(d, "maxLOD", 0) or 0)

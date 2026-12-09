@@ -323,6 +323,16 @@ SettingsDialog::SettingsDialog(ICaptureContext &ctx, QWidget *parent)
   refreshMCPUrlLabel();
   ui->label_AI_MCP_bundled->setVisible(!MCPServerManager::bundledPythonExecutablePath().isEmpty());
 
+  if(const SDObject *setting = RENDERDOC_GetConfigSetting("Capture.HotkeyNumFrames"))
+    ui->Capture_HotkeyNumFrames->setValue(qBound(1, (int)setting->AsUInt32(), 30));
+  if(const SDObject *setting = RENDERDOC_GetConfigSetting("Capture.HotkeyIncludeF2"))
+    ui->Capture_HotkeyIncludeF2->setChecked(setting->AsBool());
+  if(const SDObject *setting = RENDERDOC_GetConfigSetting("Capture.AudibleBeep"))
+    ui->Capture_AudibleBeep->setChecked(setting->AsBool());
+  ui->F2_AutoExportBundle->setChecked(m_Ctx.Config().F2_AutoExportBundle);
+  ui->F2_AutoExportLayers->setChecked(m_Ctx.Config().F2_AutoExportLayers);
+  ui->F2_AutoExportLayers->setEnabled(m_Ctx.Config().F2_AutoExportBundle);
+
   if(!RENDERDOC_CanGlobalHook())
   {
     ui->AllowGlobalHook->setEnabled(false);
@@ -1423,6 +1433,55 @@ void SettingsDialog::on_AI_MCP_PythonPath_editingFinished()
   m_Ctx.Config().AI_MCP_PythonPath = text;
   m_Ctx.Config().Save();
   emit mcpserverSettingsChanged();
+}
+
+void SettingsDialog::on_Capture_HotkeyNumFrames_valueChanged(int value)
+{
+  if(m_Init)
+    return;
+
+  if(SDObject *setting = RENDERDOC_SetConfigSetting("Capture.HotkeyNumFrames"))
+    setting->data.basic.u = (uint32_t)qBound(1, value, 30);
+  RENDERDOC_SaveConfigSettings();
+}
+
+void SettingsDialog::on_Capture_HotkeyIncludeF2_toggled(bool checked)
+{
+  if(m_Init)
+    return;
+
+  if(SDObject *setting = RENDERDOC_SetConfigSetting("Capture.HotkeyIncludeF2"))
+    setting->data.basic.b = checked;
+  RENDERDOC_SaveConfigSettings();
+}
+
+void SettingsDialog::on_Capture_AudibleBeep_toggled(bool checked)
+{
+  if(m_Init)
+    return;
+
+  if(SDObject *setting = RENDERDOC_SetConfigSetting("Capture.AudibleBeep"))
+    setting->data.basic.b = checked;
+  RENDERDOC_SaveConfigSettings();
+}
+
+void SettingsDialog::on_F2_AutoExportBundle_toggled(bool checked)
+{
+  if(m_Init)
+    return;
+
+  m_Ctx.Config().F2_AutoExportBundle = checked;
+  ui->F2_AutoExportLayers->setEnabled(checked);
+  m_Ctx.Config().Save();
+}
+
+void SettingsDialog::on_F2_AutoExportLayers_toggled(bool checked)
+{
+  if(m_Init)
+    return;
+
+  m_Ctx.Config().F2_AutoExportLayers = checked;
+  m_Ctx.Config().Save();
 }
 
 void SettingsDialog::on_Android_MaxConnectTimeout_valueChanged(double timeout)

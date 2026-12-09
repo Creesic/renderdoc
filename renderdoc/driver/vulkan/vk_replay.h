@@ -421,6 +421,12 @@ public:
 
   void ReplaceResource(ResourceId from, ResourceId to);
   void RemoveReplacement(ResourceId id);
+  RDResult InjectBufferData(ResourceId resourceId, uint64_t byteOffset, const bytebuf &data,
+                            uint32_t eventId) override;
+  RDResult InjectTextureData(ResourceId resourceId, const Subresource &sub, const bytebuf &data,
+                             uint32_t eventId) override;
+  void ClearDataInjections() override;
+  void ApplyDataOverridesAtEvent(uint32_t eventId) override;
   void ClearReplayCache();
   void ReloadShaderDebugInformation();
 
@@ -928,4 +934,9 @@ private:
                                const VkPerformanceCounterResultKHR &khrResult,
                                VkPerformanceCounterUnitKHR khrUnit,
                                VkPerformanceCounterStorageKHR khrStorage);
+
+  rdcarray<BufferDataOverride> m_BufferOverrides;
+  rdcarray<TextureDataOverride> m_TextureOverrides;
+  void ApplyBufferOverride(const BufferDataOverride &ov);
+  void ApplyTextureOverride(const TextureDataOverride &ov);
 };

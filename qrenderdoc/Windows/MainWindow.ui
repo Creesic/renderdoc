@@ -113,6 +113,7 @@
     <addaction name="separator"/>
     <addaction name="menu_Import_From"/>
     <addaction name="menu_Export_As"/>
+    <addaction name="action_Export_F2_Bundle"/>
     <addaction name="separator"/>
     <addaction name="menu_Recent_Capture_Files"/>
     <addaction name="menu_Recent_Capture_Settings"/>
@@ -446,6 +447,11 @@
   <action name="action_Save_Capture_As">
    <property name="text">
     <string>Sa&amp;ve Capture As</string>
+   </property>
+  </action>
+  <action name="action_Export_F2_Bundle">
+   <property name="text">
+    <string>Export &amp;F2 Diagnostic Bundle...</string>
    </property>
   </action>
   <action name="action_Comments">

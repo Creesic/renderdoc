@@ -58,10 +58,19 @@ public:
   GLInitParams GetInitParamsForDC(HDC dc);
 } wglhook;
 
-void DisableWGLHooksForEGL()
+bool DisableWGLHooksForEGL()
 {
+  // Loading libEGL doesn't mean the application uses EGL. libepoxy loads it
+  // while initialising an active WGL context, so the first context API wins.
+  if(wglhook.createRecurse || wglhook.haveContextCreation)
+  {
+    RDCLOG("Keeping WGL hooks active because WGL context capture has started");
+    return false;
+  }
+
   RDCLOG("Disabling WGL hooks for EGL");
   wglhook.eglDisabled = true;
+  return true;
 }
 
 void WGLHook::PopulateFromContext(HDC dc, HGLRC rc)

@@ -178,6 +178,11 @@ public:
                                                 ShaderStage type);
   void ReplaceResource(ResourceId from, ResourceId to);
   void RemoveReplacement(ResourceId id);
+  ResultDetails InjectBufferData(ResourceId resourceId, uint64_t byteOffset, const bytebuf &data,
+                                 uint32_t eventId);
+  ResultDetails InjectTextureData(ResourceId resourceId, const Subresource &sub,
+                                  const bytebuf &data, uint32_t eventId);
+  void ClearDataInjections();
   void FreeTargetResource(ResourceId id);
   void ClearReplayCache();
   void ReloadShaderDebugInformation();

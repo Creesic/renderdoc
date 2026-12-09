@@ -209,6 +209,39 @@ void VulkanReplay::ReplayLog(uint32_t endEventID, ReplayLogType replayType)
     if(replayed)
       return;
   }
+
+  if(replayType == eReplay_WithoutDraw &&
+     (!m_BufferOverrides.empty() || !m_TextureOverrides.empty()))
+  {
+    rdcarray<uint32_t> passEvents = GetPassEvents(endEventID);
+    rdcarray<uint32_t> injectEvents;
+    auto collect = [&](uint32_t eid) {
+      if(eid > 0 && eid < endEventID && passEvents.contains(eid) && !injectEvents.contains(eid))
+        injectEvents.push_back(eid);
+    };
+    for(const BufferDataOverride &ov : m_BufferOverrides)
+      collect(ov.eventId);
+    for(const TextureDataOverride &ov : m_TextureOverrides)
+      collect(ov.eventId);
+
+    if(!injectEvents.empty())
+    {
+      std::sort(injectEvents.begin(), injectEvents.end());
+
+      m_pDriver->ReplayLog(0, injectEvents[0], eReplay_WithoutDraw);
+      ApplyDataOverridesAtEvent(injectEvents[0]);
+
+      for(size_t i = 1; i < injectEvents.size(); i++)
+      {
+        m_pDriver->ReplayLog(injectEvents[i - 1], injectEvents[i], eReplay_WithoutDraw);
+        ApplyDataOverridesAtEvent(injectEvents[i]);
+      }
+
+      m_pDriver->ReplayLog(injectEvents.back(), endEventID, eReplay_WithoutDraw);
+      return;
+    }
+  }
+
   m_pDriver->ReplayLog(0, endEventID, replayType);
 }
 
@@ -5250,6 +5283,293 @@ void VulkanReplay::RemoveReplacement(ResourceId id)
 
     ClearPostVSCache();
     ClearFeedbackCache();
+  }
+}
+
+RDResult VulkanReplay::InjectBufferData(ResourceId resourceId, uint64_t byteOffset,
+                                             const bytebuf &data, uint32_t eventId)
+{
+  RDResult ret;
+  if(data.empty())
+  {
+    ret.code = ResultCode::InvalidParameter;
+    ret.message = "InjectBufferData: data must be non-empty";
+    return ret;
+  }
+
+  auto it = m_pDriver->m_CreationInfo.m_Buffer.find(resourceId);
+  if(it == m_pDriver->m_CreationInfo.m_Buffer.end())
+  {
+    ret.code = ResultCode::InvalidParameter;
+    ret.message =
+        StringFormat::Fmt("InjectBufferData: unknown buffer %s", ToStr(resourceId).c_str());
+    return ret;
+  }
+
+  if(byteOffset > it->second.size || data.size() > it->second.size - byteOffset)
+  {
+    ret.code = ResultCode::InvalidParameter;
+    ret.message = StringFormat::Fmt(
+        "InjectBufferData: write [%llu, %llu) exceeds buffer size %llu", byteOffset,
+        byteOffset + data.size(), it->second.size);
+    return ret;
+  }
+
+  for(BufferDataOverride &ov : m_BufferOverrides)
+  {
+    if(ov.resourceId == resourceId && ov.byteOffset == byteOffset && ov.eventId == eventId)
+    {
+      ov.data = data;
+      ret.code = ResultCode::Succeeded;
+      return ret;
+    }
+  }
+
+  BufferDataOverride ov;
+  ov.resourceId = resourceId;
+  ov.byteOffset = byteOffset;
+  ov.eventId = eventId;
+  ov.data = data;
+  m_BufferOverrides.push_back(std::move(ov));
+
+  ret.code = ResultCode::Succeeded;
+  return ret;
+}
+
+RDResult VulkanReplay::InjectTextureData(ResourceId resourceId, const Subresource &sub,
+                                              const bytebuf &data, uint32_t eventId)
+{
+  RDResult ret;
+  if(data.empty())
+  {
+    ret.code = ResultCode::InvalidParameter;
+    ret.message = "InjectTextureData: data must be non-empty";
+    return ret;
+  }
+
+  auto it = m_pDriver->m_CreationInfo.m_Image.find(resourceId);
+  if(it == m_pDriver->m_CreationInfo.m_Image.end())
+  {
+    ret.code = ResultCode::InvalidParameter;
+    ret.message =
+        StringFormat::Fmt("InjectTextureData: unknown image %s", ToStr(resourceId).c_str());
+    return ret;
+  }
+
+  const VulkanCreationInfo::Image &imInfo = it->second;
+  if(imInfo.samples != VK_SAMPLE_COUNT_1_BIT)
+  {
+    ret.code = ResultCode::APIUnsupported;
+    ret.message = "InjectTextureData: multisampled images are not supported";
+    return ret;
+  }
+
+  if(sub.mip >= imInfo.mipLevels || sub.slice >= imInfo.arrayLayers)
+  {
+    ret.code = ResultCode::InvalidParameter;
+    ret.message = StringFormat::Fmt(
+        "InjectTextureData: subresource (mip=%u, slice=%u) out of range (mips=%u, layers=%u)",
+        sub.mip, sub.slice, imInfo.mipLevels, imInfo.arrayLayers);
+    return ret;
+  }
+
+  uint32_t mipW = RDCMAX(1U, imInfo.extent.width >> sub.mip);
+  uint32_t mipH = RDCMAX(1U, imInfo.extent.height >> sub.mip);
+  uint32_t mipD = RDCMAX(1U, imInfo.extent.depth >> sub.mip);
+  uint64_t expectedBytes = GetByteSize(mipW, mipH, mipD, imInfo.format, 0);
+  if(data.size() < expectedBytes)
+  {
+    ret.code = ResultCode::InvalidParameter;
+    ret.message = StringFormat::Fmt(
+        "InjectTextureData: expected at least %llu bytes for %ux%ux%u format %s, got %zu",
+        expectedBytes, mipW, mipH, mipD, ToStr(imInfo.format).c_str(), data.size());
+    return ret;
+  }
+
+  for(TextureDataOverride &ov : m_TextureOverrides)
+  {
+    if(ov.resourceId == resourceId && ov.sub.mip == sub.mip && ov.sub.slice == sub.slice &&
+       ov.sub.sample == sub.sample && ov.eventId == eventId)
+    {
+      ov.data = data;
+      ret.code = ResultCode::Succeeded;
+      return ret;
+    }
+  }
+
+  TextureDataOverride ov;
+  ov.resourceId = resourceId;
+  ov.sub = sub;
+  ov.eventId = eventId;
+  ov.data = data;
+  m_TextureOverrides.push_back(std::move(ov));
+
+  ret.code = ResultCode::Succeeded;
+  return ret;
+}
+
+void VulkanReplay::ClearDataInjections()
+{
+  m_BufferOverrides.clear();
+  m_TextureOverrides.clear();
+}
+
+void VulkanReplay::ApplyBufferOverride(const BufferDataOverride &ov)
+{
+  if(!GetResourceManager()->HasResource(ov.resourceId))
+    return;
+
+  VkBuffer dstBuf = Unwrap(GetResourceManager()->GetHandle<VkBuffer>(ov.resourceId));
+  if(dstBuf == VK_NULL_HANDLE)
+    return;
+
+  GPUBuffer staging;
+  staging.Create(m_pDriver, m_pDriver->GetDev(), AlignUp<VkDeviceSize>(ov.data.size(), 4U), 1, 0);
+  void *mapped = staging.Map(NULL);
+  if(!mapped)
+  {
+    staging.Destroy();
+    return;
+  }
+  memcpy(mapped, ov.data.data(), ov.data.size());
+  staging.Unmap();
+
+  VkDevice dev = m_pDriver->GetDev();
+  const VkDevDispatchTable *vt = ObjDisp(dev);
+  VkCommandBuffer cmd = m_pDriver->GetNextCmd();
+  if(cmd != VK_NULL_HANDLE)
+  {
+    VkCommandBufferBeginInfo beginInfo = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL,
+                                          VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    VkResult vkr = vt->BeginCommandBuffer(Unwrap(cmd), &beginInfo);
+    CHECK_VKR(m_pDriver, vkr);
+
+    VkBufferCopy region = {};
+    region.srcOffset = 0;
+    region.dstOffset = ov.byteOffset;
+    region.size = ov.data.size();
+    vt->CmdCopyBuffer(Unwrap(cmd), staging.UnwrappedBuffer(), dstBuf, 1, &region);
+
+    VkBufferMemoryBarrier barrier = {
+        VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+        NULL,
+        VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+        VK_QUEUE_FAMILY_IGNORED,
+        VK_QUEUE_FAMILY_IGNORED,
+        dstBuf,
+        ov.byteOffset,
+        ov.data.size(),
+    };
+    DoPipelineBarrier(cmd, 1, &barrier);
+
+    vkr = vt->EndCommandBuffer(Unwrap(cmd));
+    CHECK_VKR(m_pDriver, vkr);
+
+    m_pDriver->SubmitCmds();
+    m_pDriver->FlushQ();
+  }
+
+  staging.Destroy();
+}
+
+void VulkanReplay::ApplyTextureOverride(const TextureDataOverride &ov)
+{
+  auto it = m_pDriver->m_CreationInfo.m_Image.find(ov.resourceId);
+  if(it == m_pDriver->m_CreationInfo.m_Image.end())
+    return;
+
+  LockedConstImageStateRef lockedImage = m_pDriver->FindConstImageState(ov.resourceId);
+  if(!lockedImage || !lockedImage->isMemoryBound)
+    return;
+
+  const VulkanCreationInfo::Image &imInfo = it->second;
+  VkImage dstImage = Unwrap(GetResourceManager()->GetHandle<VkImage>(ov.resourceId));
+  if(dstImage == VK_NULL_HANDLE)
+    return;
+
+  uint32_t mipW = RDCMAX(1U, imInfo.extent.width >> ov.sub.mip);
+  uint32_t mipH = RDCMAX(1U, imInfo.extent.height >> ov.sub.mip);
+  uint32_t mipD = RDCMAX(1U, imInfo.extent.depth >> ov.sub.mip);
+  VkDeviceSize uploadSize = (VkDeviceSize)GetByteSize(mipW, mipH, mipD, imInfo.format, 0);
+  if(uploadSize == 0 || uploadSize > ov.data.size())
+    return;
+
+  GPUBuffer staging;
+  staging.Create(m_pDriver, m_pDriver->GetDev(), AlignUp<VkDeviceSize>(uploadSize, 16U), 1, 0);
+  void *mapped = staging.Map(NULL);
+  if(!mapped)
+  {
+    staging.Destroy();
+    return;
+  }
+  memcpy(mapped, ov.data.data(), (size_t)uploadSize);
+  staging.Unmap();
+
+  VkDevice dev = m_pDriver->GetDev();
+  const VkDevDispatchTable *vt = ObjDisp(dev);
+  VkCommandBuffer cmd = m_pDriver->GetNextCmd();
+  if(cmd != VK_NULL_HANDLE)
+  {
+    VkCommandBufferBeginInfo beginInfo = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL,
+                                          VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    VkResult vkr = vt->BeginCommandBuffer(Unwrap(cmd), &beginInfo);
+    CHECK_VKR(m_pDriver, vkr);
+
+    ImageBarrierSequence setupBarriers, cleanupBarriers;
+    lockedImage->TempTransition(m_pDriver->m_QueueFamilyIdx, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                VK_ACCESS_TRANSFER_WRITE_BIT, setupBarriers, cleanupBarriers,
+                                m_pDriver->GetImageTransitionInfo());
+    m_pDriver->InlineSetupImageBarriers(cmd, setupBarriers);
+    m_pDriver->SubmitAndFlushImageStateBarriers(setupBarriers);
+
+    VkImageAspectFlags aspect = FormatImageAspects(imInfo.format);
+    if(IsDepthAndStencilFormat(imInfo.format))
+      aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+
+    VkBufferImageCopy region = {};
+    region.bufferOffset = 0;
+    region.bufferRowLength = 0;
+    region.bufferImageHeight = 0;
+    region.imageSubresource.aspectMask = aspect;
+    region.imageSubresource.mipLevel = ov.sub.mip;
+    region.imageSubresource.baseArrayLayer = ov.sub.slice;
+    region.imageSubresource.layerCount = 1;
+    region.imageOffset = {0, 0, 0};
+    region.imageExtent = {mipW, mipH, mipD};
+
+    vt->CmdCopyBufferToImage(Unwrap(cmd), staging.UnwrappedBuffer(), dstImage,
+                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+
+    m_pDriver->InlineCleanupImageBarriers(cmd, cleanupBarriers);
+
+    vkr = vt->EndCommandBuffer(Unwrap(cmd));
+    CHECK_VKR(m_pDriver, vkr);
+
+    m_pDriver->SubmitCmds();
+    m_pDriver->FlushQ();
+
+    if(!cleanupBarriers.empty())
+      m_pDriver->SubmitAndFlushImageStateBarriers(cleanupBarriers);
+  }
+
+  staging.Destroy();
+}
+
+void VulkanReplay::ApplyDataOverridesAtEvent(uint32_t eventId)
+{
+  if(m_BufferOverrides.empty() && m_TextureOverrides.empty())
+    return;
+
+  for(const BufferDataOverride &ov : m_BufferOverrides)
+  {
+    if(ov.eventId == eventId)
+      ApplyBufferOverride(ov);
+  }
+  for(const TextureDataOverride &ov : m_TextureOverrides)
+  {
+    if(ov.eventId == eventId)
+      ApplyTextureOverride(ov);
   }
 }
 

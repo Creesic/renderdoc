@@ -1227,8 +1227,8 @@ Descriptor PipeState::GetDepthTarget() const
     else if(IsCaptureMetal())
     {
       ret.resource = m_Metal->depthAttachment.resourceId;
-      ret.firstMip = m_Metal->depthAttachment.mipLevel;
-      ret.firstSlice = m_Metal->depthAttachment.slice;
+      ret.firstMip = (uint8_t)m_Metal->depthAttachment.mipLevel;
+      ret.firstSlice = (uint16_t)m_Metal->depthAttachment.slice;
       return ret;
     }
   }
@@ -1325,8 +1325,8 @@ rdcarray<Descriptor> PipeState::GetOutputTargets() const
       for(size_t i = 0; i < ret.size(); i++)
       {
         ret[i].resource = m_Metal->colorAttachments[i].resourceId;
-        ret[i].firstMip = m_Metal->colorAttachments[i].mipLevel;
-        ret[i].firstSlice = m_Metal->colorAttachments[i].slice;
+        ret[i].firstMip = (uint8_t)m_Metal->colorAttachments[i].mipLevel;
+        ret[i].firstSlice = (uint16_t)m_Metal->colorAttachments[i].slice;
       }
     }
   }

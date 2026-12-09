@@ -976,7 +976,7 @@ static void EGLHooked(void *handle, const char *libName)
 {
   RDCDEBUG("EGL library hooked");
 
-  DisableWGLHooksForEGL();
+  const bool useEGLDispatch = DisableWGLHooksForEGL();
 
   // store the handle for any pass-through implementations that need to look up their onward
   // pointers
@@ -1005,7 +1005,8 @@ static void EGLHooked(void *handle, const char *libName)
 // re-fetch all function pointers through eglGetProcAddress and don't try to use any through the
 // primary system library (opengl32.dll/libGL.so), since they may not work correctly.
 #if DISABLED(RDOC_ANDROID)
-  RDCEraseEl(GL);
+  if(useEGLDispatch)
+    RDCEraseEl(GL);
 #endif
 
   // Now that libEGL is loaded, we can immediately fill out any missing functions that weren't

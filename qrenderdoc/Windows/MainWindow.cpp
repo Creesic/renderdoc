@@ -492,6 +492,7 @@ MainWindow::MainWindow(ICaptureContext &ctx)
 
   ui->action_Save_Capture_Inplace->setEnabled(false);
   ui->action_Save_Capture_As->setEnabled(false);
+  ui->action_Export_F2_Bundle->setEnabled(false);
   ui->action_Close_Capture->setEnabled(false);
   ui->menu_Export_As->setEnabled(false);
 
@@ -1253,6 +1254,7 @@ void MainWindow::CloseCapture()
 
   ui->action_Save_Capture_Inplace->setEnabled(false);
   ui->action_Save_Capture_As->setEnabled(false);
+  ui->action_Export_F2_Bundle->setEnabled(false);
   ui->menu_Export_As->setEnabled(false);
 }
 
@@ -2296,6 +2298,7 @@ void MainWindow::OnCaptureLoaded()
   // as any changes are made.
   ui->action_Save_Capture_Inplace->setEnabled(m_Ctx.IsCaptureTemporary());
   ui->action_Save_Capture_As->setEnabled(true);
+  ui->action_Export_F2_Bundle->setEnabled(m_Ctx.IsCaptureLocal());
   ui->action_Close_Capture->setEnabled(true);
   ui->menu_Export_As->setEnabled(true);
 
@@ -2359,6 +2362,7 @@ void MainWindow::OnCaptureClosed()
 {
   ui->action_Save_Capture_Inplace->setEnabled(false);
   ui->action_Save_Capture_As->setEnabled(false);
+  ui->action_Export_F2_Bundle->setEnabled(false);
   ui->action_Close_Capture->setEnabled(false);
   ui->menu_Export_As->setEnabled(false);
 
@@ -2539,6 +2543,65 @@ void MainWindow::on_action_Save_Capture_Inplace_triggered()
 void MainWindow::on_action_Save_Capture_As_triggered()
 {
   PromptSaveCaptureAs();
+}
+
+void MainWindow::on_action_Export_F2_Bundle_triggered()
+{
+  if(!m_Ctx.IsCaptureLoaded() || !m_Ctx.IsCaptureLocal())
+    return;
+
+  const QString capPath = m_Ctx.GetCaptureFilename();
+  const QFileInfo fi(capPath);
+  const QString defaultDir = fi.absoluteDir().absolutePath();
+
+  const QString parentDir = RDDialog::getExistingDirectory(
+      this, tr("Select destination folder for F2 diagnostic bundle"), defaultDir);
+  if(parentDir.isEmpty())
+    return;
+
+  const QString outDir = QDir(parentDir).absoluteFilePath(fi.completeBaseName() + lit("_f2"));
+
+  QMessageBox::StandardButton layersReply = RDDialog::question(
+      this, tr("Include Per-Pass Layers?"),
+      tr("Also dump per-pass render-target layers (layers/capture.json + sNNN.raw)?\n\n"
+         "Output folder:\n%1")
+          .arg(outDir),
+      QMessageBox::Yes | QMessageBox::No | QMessageBox::Cancel, QMessageBox::Yes);
+  if(layersReply == QMessageBox::Cancel)
+    return;
+
+  const bool includeLayers = (layersReply == QMessageBox::Yes);
+  QString err;
+  QProcess *proc =
+      MCPServerManager::startF2Export(m_Ctx, capPath, outDir, includeLayers, &err, this);
+  if(!proc)
+  {
+    RDDialog::critical(this, tr("F2 Export Failed"), err);
+    return;
+  }
+
+  statusText->setText(tr("Exporting F2 diagnostic bundle to %1...").arg(outDir));
+
+  QObject::connect(
+      proc, OverloadedSlot<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+      [this, proc, outDir](int exitCode, QProcess::ExitStatus status) {
+        const QString output = QString::fromUtf8(proc->readAllStandardOutput()).trimmed();
+        proc->deleteLater();
+        if(status == QProcess::NormalExit && exitCode == 0)
+        {
+          statusText->setText(tr("Exported F2 diagnostic bundle to %1").arg(outDir));
+          RDDialog::information(this, tr("F2 Export Complete"),
+                                tr("Exported F2 diagnostic bundle to:\n%1").arg(outDir));
+        }
+        else
+        {
+          statusText->setText(tr("F2 diagnostic bundle export failed."));
+          RDDialog::critical(this, tr("F2 Export Failed"),
+                             tr("F2 exporter exited with code %1.\n\n%2")
+                                 .arg(exitCode)
+                                 .arg(output.right(2000)));
+        }
+      });
 }
 
 void MainWindow::on_action_About_triggered()

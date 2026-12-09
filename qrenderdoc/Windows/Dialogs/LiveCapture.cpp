@@ -24,6 +24,8 @@
 
 #include "LiveCapture.h"
 #include <QDesktopServices>
+#include <QDir>
+#include <QFileInfo>
 #include <QHostInfo>
 #include <QMenu>
 #include <QMetaProperty>
@@ -34,6 +36,7 @@
 #include <QStyledItemDelegate>
 #include <QToolBar>
 #include <QToolButton>
+#include "Code/Interface/MCPServerManager.h"
 #include "Code/QRDUtils.h"
 #include "Code/Resources.h"
 #include "Code/qprocessinfo.h"
@@ -1172,6 +1175,17 @@ void LiveCapture::captureAdded(const QString &name, const NewCaptureData &newCap
   AddCapture(item, cap);
 
   ui->captures->addItem(item);
+
+  if(m_Ctx.Config().F2_AutoExportBundle && newCapture.local && !newCapture.path.empty())
+  {
+    const QString capPath = newCapture.path;
+    const QFileInfo fi(capPath);
+    const QString outDir =
+        fi.absoluteDir().absoluteFilePath(fi.completeBaseName() + lit("_f2"));
+    QString err;
+    MCPServerManager::startF2Export(m_Ctx, capPath, outDir, m_Ctx.Config().F2_AutoExportLayers,
+                                    &err, NULL);
+  }
 }
 
 void LiveCapture::connectionClosed()

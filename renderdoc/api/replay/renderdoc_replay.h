@@ -751,6 +751,51 @@ See :meth:`ReplaceResource`.
 )");
   virtual void RemoveReplacement(ResourceId id) = 0;
 
+  DOCUMENT(R"(Inject arbitrary raw bytes into a buffer during replay.
+
+When ``eventId`` is ``0``, the bytes are uploaded at frame start right after initial contents are
+applied. When ``eventId`` is greater than ``0``, the bytes are uploaded immediately before that
+event executes during replay (supported in D3D12, Vulkan, and D3D11).
+
+Call :meth:`SetFrameEvent` afterwards to re-replay with the injected data active.
+
+:param ResourceId resourceId: The id of the target buffer resource.
+:param int byteOffset: Byte offset within the buffer where ``data`` should be written.
+:param bytes data: Raw bytes to upload.
+:param int eventId: Event ID before which to apply the injection, or ``0`` for frame start.
+:return: A :class:`ResultDetails` indicating success or failure.
+:rtype: ResultDetails
+)");
+  virtual ResultDetails InjectBufferData(ResourceId resourceId, uint64_t byteOffset,
+                                         const bytebuf &data, uint32_t eventId) = 0;
+
+  DOCUMENT(R"(Inject arbitrary raw bytes into a texture subresource during replay.
+
+``data`` must contain tightly packed rows matching the texture subresource's native pixel format
+(same layout as returned by :meth:`GetTextureData`). When ``eventId`` is ``0``, the bytes are
+uploaded at frame start right after initial contents are applied. When ``eventId`` is greater than
+``0``, the bytes are uploaded immediately before that event executes during replay (supported in
+D3D12, Vulkan, and D3D11).
+
+Call :meth:`SetFrameEvent` afterwards to re-replay with the injected data active.
+
+:param ResourceId resourceId: The id of the target texture resource.
+:param Subresource sub: The mip/slice/sample subresource to overwrite.
+:param bytes data: Tightly packed raw texel bytes in the texture's native format.
+:param int eventId: Event ID before which to apply the injection, or ``0`` for frame start.
+:return: A :class:`ResultDetails` indicating success or failure.
+:rtype: ResultDetails
+)");
+  virtual ResultDetails InjectTextureData(ResourceId resourceId, const Subresource &sub,
+                                          const bytebuf &data, uint32_t eventId) = 0;
+
+  DOCUMENT(R"(Remove all active buffer and texture data injections registered via
+:meth:`InjectBufferData` and :meth:`InjectTextureData`.
+
+Call :meth:`SetFrameEvent` afterwards to restore unmodified replay state.
+)");
+  virtual void ClearDataInjections() = 0;
+
   DOCUMENT(R"(Free a previously created target shader.
 
 See :meth:`BuildTargetShader`.

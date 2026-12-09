@@ -1588,6 +1588,9 @@ void WrappedID3D11Device::ReplayLog(uint32_t startEventID, uint32_t endEventID,
     RENDERDOC_PROFILEREGION("ApplyInitialContents");
     D3D11MarkerRegion apply("!!!!RenderDoc Internal: ApplyInitialContents");
     GetResourceManager()->ApplyInitialContents();
+
+    if(m_Replay)
+      m_Replay->ApplyDataOverridesAtEvent(0);
   }
 
   m_State = CaptureState::ActiveReplaying;

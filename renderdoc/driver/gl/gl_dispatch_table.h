@@ -990,9 +990,9 @@ void EnableGLHooks();
 void DisableGLHooks();
 
 #if ENABLED(RDOC_WIN32)
-void DisableWGLHooksForEGL();
+bool DisableWGLHooksForEGL();
 #else
-#define DisableWGLHooksForEGL() (void)0
+#define DisableWGLHooksForEGL() true
 #endif
 
 // this function looks up our list of hook entry points and returns our hook entry point instead of

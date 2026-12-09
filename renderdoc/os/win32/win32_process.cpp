@@ -1758,6 +1758,11 @@ uint32_t Process::GetCurrentPID()
   return (uint32_t)GetCurrentProcessId();
 }
 
+void Process::PlayNotificationBeep()
+{
+  MessageBeep(0);
+}
+
 void Process::Shutdown()
 {
   // nothing to do

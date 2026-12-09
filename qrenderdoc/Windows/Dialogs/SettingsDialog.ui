@@ -1339,21 +1339,81 @@ Only happens if the capture is not in the recent files list.</string>
             </property>
            </widget>
           </item>
-          <item row="6" column="0" colspan="2">
-           <spacer name="verticalSpacer_MCP">
-            <property name="orientation">
-             <enum>Qt::Vertical</enum>
+         </layout>
+        </widget>
+       </item>
+       <item>
+        <widget class="QGroupBox" name="groupBox_F2Capture">
+         <property name="title">
+          <string>F2 / Plume-style diagnostic capture</string>
+         </property>
+         <layout class="QGridLayout" name="gridLayout_F2Capture">
+          <item row="0" column="0">
+           <widget class="QLabel" name="label_Capture_HotkeyNumFrames">
+            <property name="text">
+             <string>Frames per capture hotkey press</string>
             </property>
-            <property name="sizeHint" stdset="0">
-             <size>
-              <width>20</width>
-              <height>200</height>
-             </size>
+            <property name="toolTip">
+             <string>Number of consecutive frames to capture when pressing the capture hotkey (e.g. 3 for Plume-F2-style bursts).</string>
             </property>
-           </spacer>
+           </widget>
+          </item>
+          <item row="0" column="1">
+           <widget class="QSpinBox" name="Capture_HotkeyNumFrames">
+            <property name="minimum">
+             <number>1</number>
+            </property>
+            <property name="maximum">
+             <number>30</number>
+            </property>
+            <property name="value">
+             <number>1</number>
+            </property>
+           </widget>
+          </item>
+          <item row="1" column="0" colspan="2">
+           <widget class="QCheckBox" name="Capture_HotkeyIncludeF2">
+            <property name="text">
+             <string>Also trigger capture with F2 hotkey</string>
+            </property>
+           </widget>
+          </item>
+          <item row="2" column="0" colspan="2">
+           <widget class="QCheckBox" name="Capture_AudibleBeep">
+            <property name="text">
+             <string>Play audible confirmation beep on capture start and completion</string>
+            </property>
+           </widget>
+          </item>
+          <item row="3" column="0" colspan="2">
+           <widget class="QCheckBox" name="F2_AutoExportBundle">
+            <property name="text">
+             <string>Auto-export F2 diagnostic bundle (log, shaders, textures) on new local captures</string>
+            </property>
+           </widget>
+          </item>
+          <item row="4" column="0" colspan="2">
+           <widget class="QCheckBox" name="F2_AutoExportLayers">
+            <property name="text">
+             <string>Include per-pass render-target layer dump (capture.json + sNNN.raw) in auto-export</string>
+            </property>
+           </widget>
           </item>
          </layout>
         </widget>
+       </item>
+       <item>
+        <spacer name="verticalSpacer_MCP">
+         <property name="orientation">
+          <enum>Qt::Vertical</enum>
+         </property>
+         <property name="sizeHint" stdset="0">
+          <size>
+           <width>20</width>
+           <height>40</height>
+          </size>
+         </property>
+        </spacer>
        </item>
       </layout>
      </widget>

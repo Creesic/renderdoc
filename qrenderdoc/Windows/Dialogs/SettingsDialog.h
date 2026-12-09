@@ -123,6 +123,12 @@ private slots:
   void on_AI_MCP_Port_editingFinished();
   void on_AI_MCP_PythonPath_editingFinished();
 
+  void on_Capture_HotkeyNumFrames_valueChanged(int value);
+  void on_Capture_HotkeyIncludeF2_toggled(bool checked);
+  void on_Capture_AudibleBeep_toggled(bool checked);
+  void on_F2_AutoExportBundle_toggled(bool checked);
+  void on_F2_AutoExportLayers_toggled(bool checked);
+
   // manual slots
   void formatter_valueChanged(int value);
   void on_Formatter_OffsetSizeDisplayMode_currentIndexChanged(int index);

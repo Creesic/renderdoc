@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 
 def test_compact_draw_row_omits_null_slots_defaults_and_unbounded_sizes(monkeypatch):
     from renderdoc_mcp import serialize
@@ -251,3 +253,38 @@ def test_unavailable_pipe_state_is_explicit_not_empty():
     ):
         assert state["available"] is False
         assert state["reason"]
+
+
+def test_used_sampler_includes_filter_and_address_mode(monkeypatch):
+    from renderdoc_mcp import serialize
+
+    monkeypatch.setattr(serialize, "enrich_resource_dict", lambda *_args: None)
+    used = SimpleNamespace(
+        bindType="Sampler",
+        directAccess=False,
+        descriptor=None,
+        sampler=SimpleNamespace(
+            type="Sampler",
+            object=None,
+            addressU="ClampEdge",
+            addressV="Wrap",
+            addressW="Mirror",
+            compareFunction="LessEqual",
+            filter=SimpleNamespace(minify="Linear", magnify="Point", mip="Linear", filter="Comparison"),
+            maxAnisotropy=4,
+            minLOD=0,
+            maxLOD=8,
+            mipBias=0.5,
+            srgbBorder=False,
+            seamlessCubemaps=True,
+            unnormalized=False,
+        ),
+    )
+    result = serialize.serialize_used_descriptor(used, None)["sampler"]
+    assert result["address_u"] == "ClampEdge"
+    assert result["filter"] == {
+        "minify": "Linear",
+        "magnify": "Point",
+        "mip": "Linear",
+        "function": "Comparison",
+    }

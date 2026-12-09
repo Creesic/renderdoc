@@ -637,6 +637,24 @@ DECLARE_REFLECTION_STRUCT(BugReport);
   CONFIG_SETTING_VAL(public, QString, rdcstr, AI_MCP_PythonPath, "")                               \
                                                                                                    \
   DOCUMENT(                                                                                        \
+      "``True`` if RenderDoc should automatically export an F2-style diagnostic bundle folder "    \
+      "beside each newly captured local ``.rdc`` file.\n"                                          \
+      "\n"                                                                                         \
+      "Defaults to ``False``."                                                                     \
+      ""                                                                                           \
+      ":type: bool");                                                                              \
+  CONFIG_SETTING_VAL(public, bool, bool, F2_AutoExportBundle, false)                               \
+                                                                                                   \
+  DOCUMENT(                                                                                        \
+      "``True`` if automatic F2 diagnostic bundle exports should also dump per-pass render-target "\
+      "layers (``layers/capture.json`` + ``sNNN.raw``).\n"                                         \
+      "\n"                                                                                         \
+      "Defaults to ``False``."                                                                     \
+      ""                                                                                           \
+      ":type: bool");                                                                              \
+  CONFIG_SETTING_VAL(public, bool, bool, F2_AutoExportLayers, false)                               \
+                                                                                                   \
+  DOCUMENT(                                                                                        \
       "``True`` if global hooking is enabled. Since it has potentially problematic side-effects "  \
       "and is dangerous, it requires explicit opt-in.\n"                                           \
       "\n"                                                                                         \
